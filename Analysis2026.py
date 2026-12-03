@@ -1,86 +1,89 @@
 import sys
 import os
+import copy
 import glob
 import json
 import logging
 import re
+import warnings
 import numpy as np
 import pandas as pd
 
 import matplotlib
 matplotlib.use("Qt5Agg")
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.gridspec import GridSpec
 
-from scipy.special import erf
-from scipy.optimize import curve_fit
+from scipy.special import erf, erfc, erfcx
+from scipy.optimize import curve_fit, OptimizeWarning
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QPushButton, QFileDialog,
     QVBoxLayout, QHBoxLayout, QWidget, QMessageBox,
     QLabel, QDoubleSpinBox, QProgressBar, QSpinBox,
-    QComboBox, QCheckBox, QGroupBox, QGridLayout, QDockWidget
+    QComboBox, QCheckBox, QGroupBox, QGridLayout,
+    QLineEdit, QScrollArea, QDialog, QDialogButtonBox,
+    QWizard, QWizardPage, QFrame
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+# a very small window cannot hold the layout; matplotlib then just draws without it
+warnings.filterwarnings("ignore", message="constrained_layout not applied")
 logger = logging.getLogger(__name__)
 
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".tof_explorer_config.json")
 
 DEFAULT_SETTINGS = {
     "calibration": {
-        "TOF_OFFSET_NS":  16.0,  # t0 from notebook
-        "WORK_FUNCTION_EV": 0.5,  # E0 from notebook (0.5*el / el = 0.5 eV)
-        "FLIGHT_DISTANCE_M": 0.768,  # L from notebook (Johan's thesis)
+        "TOF_OFFSET_NS": 16.0,       # TOF_shift from the notebook
+        "WORK_FUNCTION_EV": 0.5,     # E0 from the notebook
+        "FLIGHT_DISTANCE_M": 0.768,  # L from the notebook (Johan's thesis)
+        "HARMONIC": 19,              # 19 x 1239.84/795 nm = 29.63 eV (old default 29.6 eV)
+        "FUNDAMENTAL_NM": 795.0,
+        "PHOTON_ENERGY_EV": 29.63,
+        "JACOBIAN": True,            # intensity per eV on energy axes
     },
     "plots": {
-        "Raw Avg": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4,
-                    "slice": {"xmin": None, "xmax": None, "colmin": None, "colmax": None},
-                    "ylim": {"ymin": None, "ymax": None}},
-        "Folded": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4,
-                   "slice": {"xmin": None, "xmax": None, "colmin": None, "colmax": None},
-                   "ylim": {"ymin": None, "ymax": None}},
-        "SC Corrected": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4,
-                         "slice": {"xmin": None, "xmax": None, "colmin": None, "colmax": None},
-                         "ylim": {"ymin": None, "ymax": None}},
-        "SC Corr BE": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4,
-                       "slice": {"xmin": None, "xmax": None, "colmin": None, "colmax": None},
-                       "ylim": {"ymin": None, "ymax": None}},
-        "FFT": {"slice": {"xmin": None, "xmax": None, "colmin": None, "colmax": None}},
-        "Dynamics Log": {"ylim": {"ymin": None, "ymax": None}},
-        "Dynamics Lin": {"ylim": {"ymin": None, "ymax": None}},
-        "Residuals": {"ylim": {"ymin": None, "ymax": None}},
+        "Viewer": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4},
+        "Raw Avg": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4},
+        "Folded": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4},
+        "SC Corrected": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4},
+        "SC Corr BE": {"cmap": "viridis", "vmin": 0.0, "vmax": 0.4},
     },
     "fit": {
         "t0_fixed_mm": 142.378,
-        "t0_optimisation": False,
-    },
-    "data": {
-        "POINTS_PER_NS": 1.0 / 0.8,
-        "BIN_TO_NS_FLAG": False,
     },
     "ui": {
         "colormaps": ["viridis", "plasma", "inferno", "magma", "jet", "gray", "cividis"],
         "last_folder": "",
         "auto_watch": False,
+        "invert_sign": False,
     },
     "analysis": {
         "file_start": 0,
-        "file_stop": 2900,
+        "file_stop": 100000,
+        "scans": "all",
+        "directions": "both",
         "model": "two_exp",
-        "bin_to_ns": False,
+        "sc_correction": True,
+        "baseline_first_delay": False,
+        "map_tof_min_ns": 200.0,
+        "map_tof_max_ns": 600.0,
         "edge_detection": {
             "tof_min_ns": 360.0,
             "tof_max_ns": 395.0,
-            "level": 35
+            "level": 35.0
         },
         "fft": {
+            "enabled": True,
+            "channel": "AVG",
             "file_start": 0,
             "file_end": 100000,
             "tof_min_ns": 100.0,
-            "tof_max_ns": 5600.0
+            "tof_max_ns": 500.0
         },
         "fitting": {
             "tof_min_ns": 370.0,
@@ -90,25 +93,26 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _deep_merge(base, override):
+    """Copy of `base` with `override` merged in at every level (keys missing in an old config keep their defaults)."""
+    out = copy.deepcopy(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
 def load_settings():
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r") as f:
                 data = json.load(f)
-            merged = DEFAULT_SETTINGS.copy()
-            for k, v in DEFAULT_SETTINGS.items():
-                if isinstance(v, dict):
-                    merged[k] = {**v, **data.get(k, {})}
-                else:
-                    merged[k] = data.get(k, v)
-            # deep-ish merge for plots
-            if "plots" in data:
-                for pname, psettings in data["plots"].items():
-                    merged["plots"][pname] = {**merged["plots"].get(pname, {}), **psettings}
-            return merged
+            return _deep_merge(DEFAULT_SETTINGS, data)
         except Exception as e:
             logger.warning(f"Failed to load settings: {e}")
-    return DEFAULT_SETTINGS.copy()
+    return copy.deepcopy(DEFAULT_SETTINGS)
 
 
 def save_settings(settings):
@@ -119,9 +123,11 @@ def save_settings(settings):
     except Exception as e:
         logger.error(f"Failed to save settings: {e}")
 
+
 def gaussian_profile(x, amp, center, sigma, offset):
     """Gaussian function for profile peak fitting"""
     return amp * np.exp(-(x - center)**2 / (2 * sigma**2)) + offset
+
 
 def calculate_fwhm(sigma):
     """Calculate FWHM from Gaussian sigma"""
@@ -135,81 +141,136 @@ def _safe_float(value, default=0.0):
         return float(default)
 
 
+def file_number(filepath):
+    """Numeric index of TOF_<n>.dat (so TOF_2 sorts before TOF_10)."""
+    m = re.search(r"(\d+)", os.path.basename(filepath))
+    return int(m.group(1)) if m else 0
+
+
+def list_tof_files(folder):
+    return sorted(glob.glob(os.path.join(folder, "TOF*.dat")), key=file_number)
+
+
 GLOBAL_SETTINGS = load_settings()
 
 
 class PhysicalConstants:
     ELECTRON_MASS = 9.1093837e-31
     ELEMENTARY_CHARGE = 1.602176634e-19
+    SPEED_OF_LIGHT = 299792458.0
+    HC_EV_NM = 1239.841984  # h*c in eV*nm
 
 
 class CalibrationConstants:
-    def __init__(self, TOF_OFFSET_NS=None, WORK_FUNCTION_EV=None, FLIGHT_DISTANCE_M=None):
-        self.TOF_OFFSET_NS = _safe_float(TOF_OFFSET_NS, GLOBAL_SETTINGS["calibration"]["TOF_OFFSET_NS"])
-        self.WORK_FUNCTION_EV = _safe_float(WORK_FUNCTION_EV, GLOBAL_SETTINGS["calibration"]["WORK_FUNCTION_EV"])
-        self.FLIGHT_DISTANCE_M = _safe_float(FLIGHT_DISTANCE_M, GLOBAL_SETTINGS["calibration"]["FLIGHT_DISTANCE_M"])
+    """Energy calibration; every value defaults to the saved settings."""
+
+    def __init__(self, TOF_OFFSET_NS=None, WORK_FUNCTION_EV=None, FLIGHT_DISTANCE_M=None,
+                 PHOTON_ENERGY_EV=None, JACOBIAN=None):
+        cal = GLOBAL_SETTINGS["calibration"]
+        self.TOF_OFFSET_NS = _safe_float(TOF_OFFSET_NS, cal["TOF_OFFSET_NS"])
+        self.WORK_FUNCTION_EV = _safe_float(WORK_FUNCTION_EV, cal["WORK_FUNCTION_EV"])
+        self.FLIGHT_DISTANCE_M = _safe_float(FLIGHT_DISTANCE_M, cal["FLIGHT_DISTANCE_M"])
+        self.PHOTON_ENERGY_EV = _safe_float(PHOTON_ENERGY_EV, cal["PHOTON_ENERGY_EV"])
+        self.JACOBIAN = bool(cal["JACOBIAN"] if JACOBIAN is None else JACOBIAN)
 
 
-def tof_to_ke(tof_ns, calibration: CalibrationConstants, bin_to_ns=False, points_per_ns=None):
+def tof_to_ke(tof_ns, calibration: CalibrationConstants):
+    """KE (eV) of each TOF value (ns): KE = 0.5*m*(L/(t - t0))^2. Samples at or before t0 get NaN."""
     arr = np.asarray(tof_ns, dtype=float)
-    if bin_to_ns:
-        pts = _safe_float(points_per_ns, GLOBAL_SETTINGS["data"].get("POINTS_PER_NS", 1.0/0.8))
-        if pts == 0:
-            pts = 1.0
-        arr = arr / pts
-
     tof_shifted = arr - calibration.TOF_OFFSET_NS
-    tof_shifted = np.where(np.abs(tof_shifted) < 1e-12, 1e-12, tof_shifted)
-
-    v = calibration.FLIGHT_DISTANCE_M / (tof_shifted * 1e-9)
-    ke_eV = 0.5 * PhysicalConstants.ELECTRON_MASS * v**2 / PhysicalConstants.ELEMENTARY_CHARGE
-    # Note: old code subtracts a constant 0.51 in its expression; your newer code uses WORK_FUNCTION separately.
-    return ke_eV
-
-
-def tof_to_binding_energy(tof_ns, photon_energy_eV, calibration: CalibrationConstants, bin_to_ns=False, points_per_ns=None):
-    ke = tof_to_ke(tof_ns, calibration, bin_to_ns=bin_to_ns, points_per_ns=points_per_ns)
-    return _safe_float(photon_energy_eV) - ke - calibration.WORK_FUNCTION_EV
+    with np.errstate(divide="ignore", invalid="ignore"):
+        v = calibration.FLIGHT_DISTANCE_M / (tof_shifted * 1e-9)
+        ke_eV = 0.5 * PhysicalConstants.ELECTRON_MASS * v**2 / PhysicalConstants.ELEMENTARY_CHARGE
+    # Before the offset the squared velocity would rise again and fold the axis back
+    return np.where(tof_shifted > 0, ke_eV, np.nan)
 
 
-def load_log_file(folder_path):
+def tof_to_binding_energy(tof_ns, photon_energy_eV, calibration: CalibrationConstants):
+    """BE = hv - KE - W."""
+    return _safe_float(photon_energy_eV) - tof_to_ke(tof_ns, calibration) - calibration.WORK_FUNCTION_EV
+
+
+def tof_jacobian(tof_ns, calibration: CalibrationConstants):
+    """|dt/dE| in ns per eV: (t - t0)^3 / (m L^2). NaN at or before t0."""
+    t = (np.asarray(tof_ns, dtype=float) - calibration.TOF_OFFSET_NS) * 1e-9
+    with np.errstate(invalid="ignore", over="ignore"):
+        jac = t**3 / (PhysicalConstants.ELECTRON_MASS * calibration.FLIGHT_DISTANCE_M**2)  # s per J
+        jac = jac * PhysicalConstants.ELEMENTARY_CHARGE * 1e9                            # ns per eV
+    return np.where(t > 0, jac, np.nan)
+
+
+def energy_density_factor(tof_ns, calibration: CalibrationConstants):
+    """Multiply an intensity per TOF sample by this to get intensity per eV.
+
+    (intensity / sample) / (ns / sample) * (ns / eV) = intensity / eV.
+    Same correction as the notebook's KE spectrum (t^3 / (m L^2)), with the TOF offset.
     """
-    Load log.dat file and extract scan parameters.
-    Returns:  Npts, l_mm, t_fs, labtime
-    """
+    tof = np.asarray(tof_ns, dtype=float)
+    dt = np.abs(np.gradient(tof)) if tof.size > 1 else np.ones_like(tof)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return tof_jacobian(tof, calibration) / dt
+
+
+def read_log(folder_path):
+    """log.dat as an (n, 3) array [step, lab time (s), stage (mm)], or None."""
+    log_path = os.path.join(folder_path, "log.dat")
+    if not os.path.exists(log_path):
+        return None
     try:
-        log_path = os.path.join(folder_path, "log.dat")
-        if not os.path.exists(log_path):
-            logger.warning(f"log.dat not found in {folder_path}, using defaults")
-            return None, None, None, None
-        
-        LOG = np.loadtxt(log_path, usecols=(0, 1, 2))
-        logger.info(f"Loaded log.dat with {LOG.shape[0]} lines")
-        
-        # Calculate number of points per scan
-        Npts = int(np.max(LOG[:, 0]) // 2) + 1
-        
-        # Extract motor positions for first scan
-        l_mm = LOG[0:Npts, 2]
-        
-        # Calculate time axis in femtoseconds
-        l0_mm = GLOBAL_SETTINGS["fit"]. get("t0_fixed_mm", 142.298)
-        speed_of_light = 299792458  # m/s
-        t_fs = (l_mm - l0_mm) * 1e-3 / speed_of_light * 2 * 1e15
-        
-        # Calculate lab time
-        labtime = LOG[:, 1] - LOG[0, 1]
-        
-        logger.info(f"Npts={Npts}, scan range: {np.min(t_fs):.1f} to {np.max(t_fs):.1f} fs")
-        
-        return Npts, l_mm, t_fs, labtime
-        
+        return np.atleast_2d(np.loadtxt(log_path, usecols=(0, 1, 2)))
     except Exception as e:
-        logger.exception(f"Failed to load log.dat: {e}")
+        logger.warning(f"Could not read {log_path}: {e}")
+        return None
+
+
+def delays_from_log(LOG, l0_mm):
+    """Notebook 'Data loading': Npts = max(step)//2 + 1, t = 2 (l - l0) / c."""
+    Npts = int(np.max(LOG[:, 0]) // 2) + 1
+    l_mm = LOG[0:Npts, 2]
+    t_fs = (l_mm - l0_mm) * 1e-3 / PhysicalConstants.SPEED_OF_LIGHT * 2 * 1e15
+    labtime = LOG[:, 1] - LOG[0, 1]
+    return Npts, l_mm, t_fs, labtime
+
+
+def load_log_file(folder_path, l0_mm=None):
+    """Returns Npts, l_mm, t_fs, labtime (all None without a readable log.dat)."""
+    LOG = read_log(folder_path)
+    if LOG is None:
+        logger.warning(f"log.dat not found or unreadable in {folder_path}")
         return None, None, None, None
+    if l0_mm is None:
+        l0_mm = GLOBAL_SETTINGS["fit"].get("t0_fixed_mm", 142.378)
+    Npts, l_mm, t_fs, labtime = delays_from_log(LOG, float(l0_mm))
+    logger.info(f"log.dat: {LOG.shape[0]} lines, Npts={Npts}, delays {np.min(t_fs):.1f} to {np.max(t_fs):.1f} fs")
+    return Npts, l_mm, t_fs, labtime
+
+
+def read_tof_file(fpath):
+    """TOF_<n>.dat -> DataFrame. Any run of spaces/tabs separates columns (like np.loadtxt)."""
+    # round_trip: the same numbers as np.loadtxt, to the last digit (files written with %.18e)
+    return pd.read_csv(fpath, comment="#", sep=r"\s+", header=None, float_precision="round_trip")
+
+
+def reduce_columns(x, M, max_cols=None):
+    """Average neighbouring columns so that at most max_cols are drawn (keeps the signal, unlike striding)."""
+    max_cols = max_cols or MAX_DISPLAY_COLS
+    n = M.shape[1]
+    if n <= max_cols:
+        return np.asarray(x, float), M
+    step = int(np.ceil(n / max_cols))
+    m = n // step
+    xr = np.asarray(x[:m * step], float).reshape(m, step).mean(axis=1)
+    Mr = M[:, :m * step].reshape(M.shape[0], m, step).mean(axis=2)
+    return xr, Mr
+
+
+def normalise_max_abs(M):
+    d = float(np.nanmax(np.abs(M))) if np.size(M) else 0.0
+    return M / d if d > 0 and np.isfinite(d) else M
 
 
 MAX_DISPLAY_COLS = 1400
+
 
 class FastLoader(QThread):
     progress = pyqtSignal(int)
@@ -219,138 +280,522 @@ class FastLoader(QThread):
         super().__init__()
         self.folder_path = folder_path
 
-    @staticmethod
-    def _extract_file_number(filepath: str) -> int:
-        """
-        Numeric key like old OnlineAnalysis:
-        int(a.split('_')[-1].split('.')[0])
-        Robust for 'TOF_123.dat' and also 'TOF123.dat' (fallback regex).
-        """
-        base = os.path.basename(filepath)
-        m = re.search(r"(\d+)", base)
-        if m:
-            try:
-                return int(m.group(1))
-            except Exception:
-                return 0
-        return 0
+    # kept for callers of the old API
+    _extract_file_number = staticmethod(file_number)
 
-    def _read_tof_like_old(self, fpath):
-        try:
-            df = pd.read_table(fpath, comment="#", sep=" ", header=None, engine="python")
-            return df
-        except Exception:
-            # robust fallback
-            df = pd.read_table(fpath, comment="#", delim_whitespace=True, header=None, engine="python")
-            return df
+    @staticmethod
+    def _read_tof_like_old(fpath):
+        return read_tof_file(fpath)
 
     def run(self):
         try:
+            files = list_tof_files(self.folder_path)
+            if not files:
+                raise FileNotFoundError("No TOF*.dat files found")
             cache_file = os.path.join(self.folder_path, "processed_cache.npz")
             if os.path.exists(cache_file):
                 self.progress.emit(10)
                 try:
                     cache = np.load(cache_file)
-                    self.progress.emit(40)
-                    self.finished.emit({
-                        "tof": cache["tof"],
-                        "analog": cache["analog"],
-                        "counting": cache["counting"],
-                        "folder": self.folder_path,
-                        "cached": True,
-                    })
-                    self.progress.emit(100)
-                    return
+                    n_cached = cache["analog"].shape[0]
+                    # a cache with more rows than files on disk belongs to another state of the folder
+                    if n_cached <= len(files):
+                        self.progress.emit(40)
+                        self.finished.emit({"tof": cache["tof"], "analog": cache["analog"],
+                                            "counting": cache["counting"], "folder": self.folder_path,
+                                            "cached": True, "stopped_at": None,
+                                            "first_file_number": file_number(files[0])})
+                        self.progress.emit(100)
+                        return
+                    logger.warning("Cache has more files than the folder; re-reading the files")
                 except Exception:
-                    logger.warning("Cache exists but failed to load; falling back to parsing")
+                    logger.warning("Cache exists but failed to load; re-reading the files")
 
-            files = glob.glob(os.path.join(self.folder_path, "TOF*.dat"))
-            files = sorted(files, key=self._extract_file_number)
-            if not files:
-                raise FileNotFoundError("No TOF*.dat files found")
-
+            # Every row must be the file with the same number: a skipped file would shift all
+            # later files to the wrong delay. So reading stops at the first file that cannot be
+            # used (typically the one being written during acquisition).
             analog_list, counting_list = [], []
             tof_axis = None
+            stopped_at = None
             total = len(files)
-            # Check if binning is enabled
-            BIN_TO_NS_FLAG = bool(GLOBAL_SETTINGS["data"]. get("BIN_TO_NS_FLAG", False))
-            DATA_POINTS_PER_NS = int(_safe_float(GLOBAL_SETTINGS["data"].get("POINTS_PER_NS", 1.0/0.8)))
-            
+            first_no = file_number(files[0])
             for i, fpath in enumerate(files):
+                if file_number(fpath) != first_no + i:
+                    stopped_at = (fpath, f"TOF_{first_no + i}.dat is missing (file numbers must be consecutive)")
+                    break
                 try:
-                    df = self._read_tof_like_old(fpath)
-                    if df.shape[1] < 2:
-                        logger.warning(f"{fpath} has fewer than 2 columns — skipping")
-                        continue
-                    
-                    if tof_axis is None:
-                        if BIN_TO_NS_FLAG and DATA_POINTS_PER_NS > 0:
-                            # Bin TOF axis to ns
-                            raw_tof = df.iloc[: , 0].to_numpy()
-                            tof_axis = raw_tof[:: DATA_POINTS_PER_NS]
-                        else:
-                            tof_axis = df.iloc[:, 0].to_numpy()
-                    
-                    # Process analog signal
-                    analog_raw = df.iloc[:, 1].to_numpy()
-                    if BIN_TO_NS_FLAG and DATA_POINTS_PER_NS > 0:
-                        # Reshape and average per ns
-                        n_bins = len(analog_raw) // DATA_POINTS_PER_NS
-                        if n_bins > 0:
-                            _avg = np.reshape(analog_raw[: n_bins * DATA_POINTS_PER_NS], 
-                                            (n_bins, DATA_POINTS_PER_NS))
-                            analog_list.append(np.mean(_avg, axis=1))
-                        else: 
-                            analog_list.append(analog_raw)
-                    else: 
-                        analog_list.append(analog_raw)
-                    
-                    # Process counting signal
-                    if df.shape[1] > 2:
-                        counting_raw = df.iloc[:, 2]. to_numpy()
-                        if BIN_TO_NS_FLAG and DATA_POINTS_PER_NS > 0:
-                            # Reshape and sum per ns
-                            n_bins = len(counting_raw) // DATA_POINTS_PER_NS
-                            if n_bins > 0:
-                                _cnt = np.reshape(counting_raw[: n_bins * DATA_POINTS_PER_NS],
-                                                (n_bins, DATA_POINTS_PER_NS))
-                                counting_list.append(np.sum(_cnt, axis=1))
-                            else:
-                                counting_list.append(counting_raw)
-                        else:
-                            counting_list.append(counting_raw)
-                    else: 
-                        # No counting data
-                        if BIN_TO_NS_FLAG and DATA_POINTS_PER_NS > 0 and len(analog_list) > 0:
-                            counting_list.append(np.zeros(len(analog_list[-1])))
-                        else: 
-                            counting_list.append(np.zeros_like(tof_axis))
-                except Exception as e_file:
-                    logger.warning(f"Failed to parse {fpath}: {e_file} — skipping")
-                    continue
-
+                    df = read_tof_file(fpath)
+                except Exception as e:
+                    stopped_at = (fpath, f"cannot be read ({e})")
+                    break
+                if df.shape[1] < 2:
+                    stopped_at = (fpath, "has fewer than 2 columns")
+                    break
+                if tof_axis is None:
+                    tof_axis = df.iloc[:, 0].to_numpy(dtype=float)
+                elif df.shape[0] != tof_axis.size:
+                    stopped_at = (fpath, f"has {df.shape[0]} rows instead of {tof_axis.size} (still being written?)")
+                    break
+                analog_list.append(df.iloc[:, 1].to_numpy(dtype=float))
+                counting_list.append(df.iloc[:, 2].to_numpy(dtype=float) if df.shape[1] > 2
+                                     else np.zeros(tof_axis.size))
                 self.progress.emit(int(80 * (i + 1) / total))
 
             if not analog_list:
-                raise RuntimeError("No valid TOF data files could be parsed")
+                raise RuntimeError(f"No usable TOF file: {stopped_at[0]} {stopped_at[1]}" if stopped_at
+                                   else "No valid TOF data files could be parsed")
+            if stopped_at:
+                logger.warning(f"Stopped reading at {os.path.basename(stopped_at[0])}: {stopped_at[1]}")
 
             analog_arr = np.vstack(analog_list)
             counting_arr = np.vstack(counting_list)
-
             np.savez_compressed(cache_file, tof=tof_axis, analog=analog_arr, counting=counting_arr)
-
             self.progress.emit(90)
-            self.finished.emit({
-                "tof": tof_axis,
-                "analog": analog_arr,
-                "counting": counting_arr,
-                "folder": self.folder_path,
-                "cached": False,
-            })
+            self.finished.emit({"tof": tof_axis, "analog": analog_arr, "counting": counting_arr,
+                                "folder": self.folder_path, "cached": False, "first_file_number": first_no,
+                                "stopped_at": (os.path.basename(stopped_at[0]), stopped_at[1]) if stopped_at else None})
             self.progress.emit(100)
         except Exception as e:
             logger.exception("FastLoader failed")
             self.finished.emit({"error": str(e)})
+
+# ============================================================================
+# Analysis helpers (same steps as NewTemplate.ipynb)
+# ============================================================================
+
+def tof_window(tof_axis, ns_min, ns_max):
+    """Column slice [i1, i2) for a TOF range given in ns.
+
+    Uses the TOF axis read from the files, so it is right whatever TOF[0] is.
+    For the usual axis TOF[i] = 0.8*i ns it gives exactly the notebook's
+    int(ns * POINTS_PER_NS) indices.
+    """
+    tof_axis = np.asarray(tof_axis, dtype=float)
+    n = tof_axis.size
+    lo, hi = sorted((float(ns_min), float(ns_max)))
+    eps = 1e-6  # ns; keeps e.g. 0.8*425 = 340.00000000000006 on the right side of 340
+    i1 = int(np.searchsorted(tof_axis, lo + eps, side="right")) - 1
+    i2 = int(np.searchsorted(tof_axis, hi + eps, side="right")) - 1
+    if hi >= tof_axis[-1]:
+        i2 = n
+    i1 = max(0, min(i1, n - 1))
+    i2 = max(i1 + 1, min(i2, n))
+    return i1, i2
+
+
+def parse_scan_set(spec):
+    """'all' -> None, '1-3,6-9,11' -> [1, 2, 3, 6, 7, 8, 9, 11] (notebook SCAN_SET syntax)."""
+    s = (spec or "").replace(" ", "").lower()
+    if s in ("", "all", "*"):
+        return None
+    ids = set()
+    for part in s.split(","):
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            a, b = sorted((int(m.group(1)), int(m.group(2))))
+            ids.update(range(a, b + 1))
+        elif part.isdigit():
+            ids.add(int(part))
+        else:
+            raise ValueError(f"Cannot read scan selection '{spec}'. Use 'all' or e.g. '1-3,6-9,11'.")
+    return sorted(i for i in ids if i >= 1)
+
+
+def _compact_ids(ids):
+    """[1,2,3,6,7,9] -> '1-3,6-7,9'."""
+    ids = sorted(ids or [])
+    out, i = [], 0
+    while i < len(ids):
+        j = i
+        while j + 1 < len(ids) and ids[j + 1] == ids[j] + 1:
+            j += 1
+        out.append(str(ids[i]) if i == j else f"{ids[i]}-{ids[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def scan_layout(LOG, first_file_number, n_files, l0_mm):
+    """Where every loaded file sits in the stage scan, from log.dat (log line n = file TOF_n).
+
+    A scan is one round trip of the stage: the step counter (log column 0) starts again at 0
+    for every scan. Inside a scan the first sweep is 'forward' and the way back 'backward',
+    decided from the logged stage position (column 2), so a turning point that belongs to
+    one sweep, or sweeps of different length, need no assumption.
+    Each file is given the nearest stage position of the reference sweep (the forward sweep
+    of the first complete scan). Returns a dict of per-file arrays and the scan structure.
+    """
+    off = int(first_file_number)
+    step, x_all = LOG[:, 0], LOG[:, 2]
+    n_lines = LOG.shape[0]
+    reset = np.r_[True, step[1:] < step[:-1]]
+    run_all = np.cumsum(reset)
+    fwd_all = np.zeros(n_lines, bool)
+    sizes = {}
+    for r in np.unique(run_all):
+        idx = np.where(run_all == r)[0]
+        sizes[int(r)] = idx.size
+        # direction of the move that brought the stage to each line; a line without a move
+        # (first line, or a position measured twice, e.g. the turning point) takes the direction
+        # of the next move, or of the previous one at the end of the scan
+        d = np.r_[0.0, np.sign(np.diff(x_all[idx]))]
+        nz = d[d != 0]
+        first_dir = nz[0] if nz.size else 1.0
+        nxt = 0.0
+        for j in range(idx.size - 1, -1, -1):
+            if d[j] != 0:
+                nxt = d[j]
+            elif nxt != 0:
+                d[j] = nxt
+        prev = first_dir
+        for j in range(idx.size):
+            if d[j] == 0:
+                d[j] = prev
+            prev = d[j]
+        fwd_all[idx] = d == first_dir
+    n_valid = max(0, min(int(n_files), n_lines - off))
+    sl = slice(off, off + n_valid)
+    run, fwd, x = run_all[sl], fwd_all[sl], x_all[sl]
+
+    # scans whose every log line has a loaded file
+    run_ids = sorted(sizes)
+    # usual scan length: most common size, ignoring the last scan (it may still be running)
+    lens = [sizes[r] for r in (run_ids[:-1] if len(run_ids) > 1 else run_ids)]
+    common = max(set(lens), key=lens.count)
+
+    def has_all_files(r):
+        lines = np.where(run_all == r)[0]
+        return bool(np.all((lines >= off) & (lines < off + n_valid)))
+
+    complete = [r for r in run_ids if sizes[r] == common and has_all_files(r)]
+    ref_run = complete[0] if complete else int(run[0]) if n_valid else 1
+    ref_lines = np.where((run_all == ref_run) & fwd_all)[0]
+    grid = np.sort(x_all[ref_lines])
+    mid = 0.5 * (grid[1:] + grid[:-1])
+    k = np.searchsorted(mid, x) if grid.size > 1 else np.zeros(n_valid, int)
+    t_fs = (x - l0_mm) * 1e-3 / PhysicalConstants.SPEED_OF_LIGHT * 2 * 1e15
+    grid_t = (grid - l0_mm) * 1e-3 / PhysicalConstants.SPEED_OF_LIGHT * 2 * 1e15
+
+    # how a complete scan is built, and how far the way back sits from the way forward
+    n_f = [int(np.sum(fwd_all[run_all == r])) for r in complete]
+    n_b = [int(np.sum(~fwd_all[run_all == r])) for r in complete]
+    off_fs = []
+    for b in range(grid.size):
+        f_t = t_fs[(k == b) & fwd]
+        b_t = t_fs[(k == b) & ~fwd]
+        if f_t.size and b_t.size:
+            off_fs.append(b_t.mean() - f_t.mean())
+    step_fs = float(np.median(np.abs(np.diff(grid_t)))) if grid.size > 1 else 0.0
+    return dict(run=run, forward=fwd, x_mm=x, t_fs=t_fs, k=k, n_valid=n_valid, n_lines=n_lines,
+                steps_per_scan=int(common), complete=complete, all_runs=run_ids, run_sizes=sizes,
+                grid_t=grid_t, step_fs=step_fs,
+                n_forward=int(np.median(n_f)) if n_f else None, n_backward=int(np.median(n_b)) if n_b else None,
+                backward_offset_fs=float(np.median(off_fs)) if off_fs else None)
+
+
+DIRECTIONS = ("both", "forward only", "backward only")
+
+
+def select_files(layout, n_start, n_stop, spec, directions="both"):
+    """Files to fold: scans (round trips) selected by `spec` inside files [n_start, n_stop).
+
+    'all' takes every complete scan in the range. A scan listed explicitly is used even if
+    unfinished (with a note). Returns (scan_ids, boolean mask over the files with a log line, notes).
+    """
+    nv = layout["n_valid"]
+    a, b = max(0, int(n_start)), min(int(n_stop), nv)
+    if b <= a:
+        raise ValueError(f"The last file ({n_stop}) must come after the first ({n_start}); "
+                         f"{nv} files have a line in log.dat.")
+    rows = np.arange(nv)
+    in_range = (rows >= a) & (rows < b)
+    run = layout["run"]
+    complete_in_range = [r for r in layout["complete"] if np.all(in_range[run == r]) and np.any(run == r)]
+    notes = []
+    wanted = parse_scan_set(spec)
+    if wanted is None:
+        ids = complete_in_range
+        partial = sorted(set(run[in_range].tolist()) - set(ids))
+        if partial:
+            notes.append(f"scan {_compact_ids(partial)} not complete in files {a}-{b - 1}, not used "
+                         f"(list it explicitly to include it)")
+    else:
+        present = set(run[in_range].tolist())
+        ids = [s for s in wanted if s in present]
+        missing = [s for s in wanted if s not in present]
+        if missing:
+            notes.append(f"scans {_compact_ids(missing)} have no files in {a}-{b - 1}")
+        unfinished = [s for s in ids if s not in complete_in_range]
+        if unfinished:
+            notes.append(f"scan {_compact_ids(unfinished)} is incomplete; its delays get fewer files")
+    if not ids:
+        raise ValueError(f"No complete scan of {layout['steps_per_scan']} steps lies in files {a}-{b - 1}. "
+                         f"List an unfinished scan explicitly (e.g. '1') to use it anyway.")
+    sel = in_range & np.isin(run, ids)
+    if directions == "forward only":
+        sel &= layout["forward"]
+    elif directions == "backward only":
+        sel &= ~layout["forward"]
+    if not sel.any():
+        raise ValueError("No file left with this direction choice.")
+    return ids, sel, notes
+
+
+def fold_by_position(M, layout, sel):
+    """Average the selected files at each stage position, scaled to the notebook's sum.
+
+    Each row is mean(files at that position) x (number of sweeps used), which equals the sum
+    of sum_pp_scans when every sweep has one file there, and stays comparable between delays
+    when a delay has fewer files (turning point, unfinished scan, unequal sweeps).
+    The delay of a row is the mean measured delay of its files (backlash included).
+    Returns (t_fs, folded rows, files per row, number of sweeps).
+    """
+    nb = layout["grid_t"].size
+    k = layout["k"][sel]
+    rows = np.asarray(M)[:layout["n_valid"]][sel].astype(float)
+    sums = np.zeros((nb, rows.shape[1]))
+    np.add.at(sums, k, rows)
+    counts = np.bincount(k, minlength=nb)
+    keep = counts > 0
+    sweeps = {(int(r), bool(f)) for r, f in zip(layout["run"][sel], layout["forward"][sel])}
+    n_sweeps = len(sweeps)
+    factor = n_sweeps / counts[keep]
+    t = np.bincount(k, weights=layout["t_fs"][sel], minlength=nb)[keep] / counts[keep]
+    return t, sums[keep] * factor[:, None], counts[keep], n_sweeps
+
+
+def describe_layout(layout):
+    """Plain-language summary of the scan structure for the wizard."""
+    L = layout
+    out = [f"log.dat: {L['n_lines']} lines; the step counter restarts every <b>{L['steps_per_scan']}</b> steps "
+           f"→ {len(L['all_runs'])} scan(s), {len(L['complete'])} complete with files loaded."]
+    if L["n_forward"] is not None:
+        nf, nbk = L["n_forward"], L["n_backward"]
+        shape = ("the turning point belongs to the forward sweep" if nf == nbk + 2 else
+                 "both sweeps visit the same positions" if nf == nbk else "the sweeps differ in length")
+        out.append(f"Each scan: <b>{nf} forward + {nbk} backward</b> files ({shape}).")
+    out.append(f"Folding by stage position gives <b>{L['grid_t'].size} delays</b> from {L['grid_t'].min():.0f} "
+               f"to {L['grid_t'].max():.0f} fs (step ≈ {L['step_fs']:.1f} fs).")
+    if L["backward_offset_fs"] is not None and L["step_fs"] > 0:
+        o = L["backward_offset_fs"]
+        out.append(f"Backward files sit {o:+.1f} fs ({o / L['step_fs']:+.2f} steps) from the forward files "
+                   f"they are averaged with (backlash); each row uses the mean measured delay of its files.")
+    return out
+
+
+def pump_charge_edge(tau, a, b, c):
+    return np.where(tau < 0, c, a * tau / (b + tau) + c)
+
+
+def find_pump_charge(tau, M, level):
+    """Space-charge edge, as in the notebook.
+
+    edge_raw: per delay, the column (relative to the window) where M is closest to `level`
+    edge_fit: a*tau/(b+tau)+c fitted to edge_raw; this is what the correction uses
+    Returns (edge_fit, edge_raw, (a, b, c) or None, ok).
+    """
+    tau = np.asarray(tau, dtype=float)
+    edge_raw = np.argmin(np.abs(np.asarray(M, dtype=float) - level), axis=1).astype(float)
+    neg = tau < 0
+    c0 = float(np.median(edge_raw[neg])) if neg.any() else float(edge_raw[np.argmin(tau)])
+    late = tau >= np.percentile(tau, 80)
+    a0 = float(np.median(edge_raw[late])) - c0
+    if a0 == 0:
+        a0 = 1.0
+    b0 = max(float(np.ptp(tau)) / 4.0, 1.0)
+    try:
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", OptimizeWarning)
+            p, _ = curve_fit(pump_charge_edge, tau, edge_raw, [a0, b0, c0], maxfev=20000)
+            edge_fit = pump_charge_edge(tau, *p)
+        if not np.all(np.isfinite(edge_fit)):
+            raise RuntimeError("edge fit gave non-finite values")
+        logger.info(f"Pump charge correction (a*tau/(b+tau)+c): a={p[0]:.3f}, b={p[1]:.3f}, c={p[2]:.3f}")
+        return edge_fit, edge_raw, tuple(float(x) for x in p), True
+    except Exception as e:
+        logger.warning(f"Space-charge edge fit failed ({e}); no correction applied")
+        return np.full_like(tau, edge_raw[0]), edge_raw, None, False
+
+
+def shift_rows(M, t, edge_ref, sc_params):
+    """Space-charge shift of rows at delays t with the fitted edge curve (same rule as correct_pump_charge)."""
+    rM = np.array(M, dtype=float, copy=True)
+    if sc_params is None:
+        return rM
+    edge = pump_charge_edge(np.asarray(t, float), *sc_params)
+    for n in range(rM.shape[0]):
+        rM[n] = np.roll(rM[n], int(edge_ref - edge[n]))
+    return rM
+
+
+def correct_pump_charge(M, edge):
+    """Shift each delay row by int(edge[0] - edge[n]) columns (notebook, np.roll wraps)."""
+    rM = M.copy()
+    for n in range(M.shape[0]):
+        rM[n, :] = np.roll(M[n, :], int(edge[0] - edge[n]))
+    return rM
+
+
+# ---------------------------------------------------------------------------
+# Fit models (same formulas as the notebook)
+# ---------------------------------------------------------------------------
+
+def _gated_exp(dt, sig, tau):
+    """0.5*(1+erf((dt/sig - sig/tau)/sqrt2)) * exp(-dt/tau), without overflow at large negative dt."""
+    dt = np.asarray(dt, dtype=float)
+    a = sig / tau
+    b = dt / sig
+    u = (a - b) / np.sqrt(2)
+    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+        far = 0.5 * erfcx(np.maximum(u, 0)) * np.exp(-(a ** 2 + b ** 2) / 2)
+        near = 0.5 * erfc(u) * np.exp(-dt / tau)
+    return np.where(u > 0, far, near)
+
+
+def _step(dt, sig):
+    return 0.5 * (1 + erf(np.asarray(dt, dtype=float) / sig / np.sqrt(2)))
+
+
+def one_exp_decay(t, t0, sig, t1, A1, B):
+    """Single exponential decay back to baseline (no step)."""
+    dt = t - t0
+    return A1 * _gated_exp(dt, sig, t1) + B
+
+
+def one_exp(t, t0, sig, t1, A1, A3, B):
+    """Notebook one_exp: decay + step (the notebook calls the step amplitude A2)."""
+    dt = t - t0
+    return A1 * _gated_exp(dt, sig, t1) + A3 * _step(dt, sig) + B
+
+
+def two_exp(t, t0, sig, t1, t2, A1, A2, A3, B):
+    dt = t - t0
+    return A1 * _gated_exp(dt, sig, t1) + A2 * _gated_exp(dt, sig, t2) + A3 * _step(dt, sig) + B
+
+
+def two_exp1(t, t0, sig, t1, t2, A1, A2, B):
+    """Notebook two_exp1: two decays, no step."""
+    dt = t - t0
+    return A1 * _gated_exp(dt, sig, t1) + A2 * _gated_exp(dt, sig, t2) + B
+
+
+FIT_MODELS = {
+    "one_exp_decay": {"func": one_exp_decay, "params": ["t0", "sig", "t1", "A1", "B"]},
+    "one_exp": {"func": one_exp, "params": ["t0", "sig", "t1", "A1", "A3", "B"]},
+    "two_exp": {"func": two_exp, "params": ["t0", "sig", "t1", "t2", "A1", "A2", "A3", "B"]},
+    "two_exp1": {"func": two_exp1, "params": ["t0", "sig", "t1", "t2", "A1", "A2", "B"]},
+}
+TIME_PARAMS = ("t0", "sig", "t1", "t2")
+
+
+def _dynamics_guess(t, S):
+    """Starting values read off the data: baseline, signed amplitude, t0, rise and decay."""
+    order = np.argsort(t)
+    ts, Ss = t[order], S[order]
+    n = ts.size
+    span = max(float(ts[-1] - ts[0]), 1.0)
+    nb = max(3, n // 10)
+    B = float(np.median(Ss[:nb]))
+    dev = Ss - B
+    if n >= 7:
+        sm = np.convolve(dev, np.ones(3) / 3, mode="same")
+        sm[0], sm[-1] = dev[0], dev[-1]
+    else:
+        sm = dev.copy()
+    k = int(np.argmax(np.abs(sm)))
+    A = float(sm[k]) if sm[k] != 0 else 1.0
+    rel = sm / A
+
+    def first_above(level):
+        idx = np.where(rel > level)[0]
+        return int(idx[0]) if idx.size else None
+
+    dstep = float(np.median(np.diff(ts))) if n > 1 else 1.0
+    i20, i50, i80 = first_above(0.2), first_above(0.5), first_above(0.8)
+    t0 = float(ts[i50]) if i50 is not None else float(ts[k])
+    if i20 is not None and i80 is not None and i80 > i20:
+        sig = (ts[i80] - ts[i20]) / 1.68  # 20-80 % of an erf step = 1.68 sigma
+    else:
+        sig = 2 * dstep
+    sig = float(np.clip(sig, max(dstep / 2, 1.0), span / 4))
+    after = np.where(rel[k:] < np.exp(-1))[0]
+    t1 = float(ts[k + after[0]] - ts[k]) if after.size else span
+    t1 = float(np.clip(t1, max(dstep, 1.0), 10 * span))
+    f = float(np.clip(np.median(dev[-nb:]) / A, 0.0, 1.0))  # fraction left at the longest delays
+    return dict(t0=t0, sig=sig, t1=t1, A=A, B=B, f=f, span=span, tmin=float(ts[0]), tmax=float(ts[-1]))
+
+
+def dynamics_p0_bounds(t, S, model_name):
+    g = _dynamics_guess(np.asarray(t, float), np.asarray(S, float))
+    A, f, t1 = g["A"], g["f"], g["t1"]
+    if model_name == "one_exp_decay":
+        p0 = [g["t0"], g["sig"], t1, A, g["B"]]
+    elif model_name == "one_exp":
+        p0 = [g["t0"], g["sig"], t1, A * (1 - f), A * f, g["B"]]
+    elif model_name == "two_exp":
+        p0 = [g["t0"], g["sig"], 0.3 * t1, 3 * t1, 0.6 * A * (1 - f), 0.4 * A * (1 - f), A * f, g["B"]]
+    elif model_name == "two_exp1":
+        p0 = [g["t0"], g["sig"], 0.3 * t1, 3 * t1, A * max(1 - f, 0.3), A * max(f, 0.3), g["B"]]
+    else:
+        raise ValueError(f"Unknown model {model_name}")
+    span = g["span"]
+    lb, ub = [], []
+    for name in FIT_MODELS[model_name]["params"]:
+        if name == "t0":
+            lb.append(g["tmin"] - 0.25 * span); ub.append(g["tmax"] + 0.25 * span)
+        elif name == "sig":
+            lb.append(0.1); ub.append(span)
+        elif name in ("t1", "t2"):
+            lb.append(1.0); ub.append(100 * span)
+        else:  # amplitudes and baseline: either sign
+            lb.append(-np.inf); ub.append(np.inf)
+    p0 = [float(np.clip(v, lo + 1e-6 * (abs(lo) + 1) if np.isfinite(lo) else v,
+                        hi - 1e-6 * (abs(hi) + 1) if np.isfinite(hi) else v))
+          for v, lo, hi in zip(p0, lb, ub)]
+    return p0, (lb, ub)
+
+
+def fit_dynamics(t, S, model_name):
+    """Fit S(t) with one of FIT_MODELS. Starting values come from the data."""
+    model = FIT_MODELS[model_name]
+    t = np.asarray(t, dtype=float)
+    S = np.asarray(S, dtype=float)
+    ok = np.isfinite(t) & np.isfinite(S)
+    p0, bounds = dynamics_p0_bounds(t[ok], S[ok], model_name)
+    npar = len(p0)
+    out = dict(p=np.asarray(p0, float), perr=np.full(npar, np.nan), pcov=None,
+               success=False, message="", p0=np.asarray(p0, float))
+    if ok.sum() <= npar:
+        out["message"] = f"only {int(ok.sum())} delay points for {npar} parameters"
+        return out
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", OptimizeWarning)
+            p, pcov = curve_fit(model["func"], t[ok], S[ok], p0=p0, bounds=bounds,
+                                method="trf", x_scale="jac", maxfev=20000)
+        perr = np.sqrt(np.abs(np.diag(pcov))) if pcov is not None else np.full(npar, np.nan)
+        if model_name in ("two_exp", "two_exp1") and p[2] > p[3]:
+            # keep t1 the fast component
+            idx = list(range(npar))
+            idx[2], idx[3], idx[4], idx[5] = 3, 2, 5, 4
+            p, perr = p[idx], perr[idx]
+            pcov = pcov[np.ix_(idx, idx)] if pcov is not None else None
+        out.update(p=p, perr=perr, pcov=pcov, success=True, message="converged")
+    except Exception as e:
+        out["message"] = str(e)
+        logger.warning(f"Dynamics fit failed: {e}")
+    return out
+
+
+def format_fit_params(model_name, p, perr):
+    names = FIT_MODELS[model_name]["params"]
+    lines = []
+    for name, v, e in zip(names, p, perr):
+        unit = " fs" if name in TIME_PARAMS else ""
+        lines.append(f"{name} = {v:.4g} ± {e:.2g}{unit}")
+    return lines
+
 
 class AnalysisWorker(QThread):
     progress = pyqtSignal(int)
@@ -362,1244 +807,1116 @@ class AnalysisWorker(QThread):
         self.data = data
         self.params = params
 
-    @staticmethod
-    def fold_twoway(M, pts):
-        sx, sy = M.shape
-        if pts <= 0:
-            return np.zeros((0, sy))
-        n = sx // pts
-        fM = np.zeros((pts, sy))
-        for i in range(n):
-            scan = M[i*pts:(i+1)*pts, :]
-            fM += scan if i % 2 == 0 else np.flipud(scan)
-        return fM
-
-    @staticmethod
-    def pump_charge_edge(tau, a, b, c):
-        b = np.maximum(b, 1e-10)
-        return np.where(tau < 0, c, a*tau/(b+tau) + c)
-
-    @staticmethod
-    def find_pump_charge(tau, M, level=30):
-        if M.size == 0:
-            return np.zeros(M.shape[0], dtype=float), np.zeros_like(tau)
-        n_rows, n_cols = M.shape
-        edges = np.zeros(n_rows, dtype=float)
-        for i in range(n_rows):
-            row = M[i, :]
-            idx = np.where(row >= level)[0]
-            if idx.size == 0:
-                k = int(np.argmax(row))
-                edges[i] = float(k)
-            else:
-                k = idx[0]
-                if k == 0:
-                    edges[i] = 0.0
-                else:
-                    y0, y1 = row[k-1], row[k]
-                    frac = 0.0 if (y1 == y0) else (level - y0) / (y1 - y0)
-                    edges[i] = (k - 1) + float(frac)
-        try:
-            p, _ = curve_fit(
-                AnalysisWorker.pump_charge_edge,
-                tau[:edges.size],
-                edges,
-                [10, 10000, 100],
-                bounds=([0, 0, 0], [np.inf, np.inf, np.inf]),
-                maxfev=5000,
-            )
-            fitted = AnalysisWorker.pump_charge_edge(tau, *p)
-            logger.info(f"Pump charge correction (a*tau/(b+tau)+c). a,b,c= {p[0]:.2f}, {p[1]:.2f}, {p[2]:.2f}")
-            return edges, fitted
-        except Exception:
-            return edges, np.zeros_like(tau)
-
-    @staticmethod
-    def correct_pump_charge(M, edge):
-        """
-        Correct pump-charge shift using np.roll (wraps at boundaries).
-        Reference implementation from notebook.
-        """
-        rM = M.copy()
-        for n in range(M.shape[0]):
-            rM[n, :] = np.roll(M[n, :], int(edge[0] - edge[n]))
-        return rM
-    
-
     def run(self):
         try:
-            AVG = self.data["analog"]
-            CNT = self.data["counting"]
-            n_start = int(self.params.get("n_start", 0))
-            n_stop = int(self.params.get("n_stop", AVG.shape[0]))
-            model_name = self.params.get("model", "two_exp")
-            fft_requested = bool(self.params.get("fft", True))
-            
-            # NEW: Get BIN_TO_NS_FLAG and calculate POINTS_PER_NS
-            bin_to_ns = bool(self.params.get("bin_to_ns", False))
-            DATA_POINTS_PER_NS = 1.0 / 0.8  # Acqiris sampling rate (200ps)
-            if bin_to_ns:
-                POINTS_PER_NS = 1
-            else:
-                POINTS_PER_NS = DATA_POINTS_PER_NS
-            
-            logger.info("=== ANALYSIS STARTED ===")
-            logger.info(f"Bin to 1ns: {bin_to_ns}")
-            logger.info(f"POINTS_PER_NS: {POINTS_PER_NS}")
-            
-            # Load log.dat to get Npts and t_fs
-            Npts, l_mm, t_fs, labtime = load_log_file(self.folder)
-            
-            # Fallback if log.dat not found
-            if Npts is None:
-                logger.warning("Using fallback: Npts=1, approximating t_fs")
-                Npts = 1
-                t_fs = np.arange(n_stop - n_start)
-            else:
-                logger.info(f"N points in the scan: {Npts}")
-                logger.info(f"Scan range: {np.min(t_fs):.1f} fs to {np.max(t_fs):.1f} fs")
-            
-            # Log TOF file information
-            n_tof_files = n_stop - n_start
-            logger.info(f"N TOF files to read: {n_tof_files}")
-            
-            # Log data points info
-            if CNT.shape[1] > 0:
-                n_points_in_tof = CNT.shape[1]
-                logger.info(f"N points within TOF files (after binning): {n_points_in_tof}")
-            
-            # Try to get N lines in TOF file (raw file info)
-            try:
-                tof_files = sorted(glob.glob(os.path.join(self.folder, "TOF*.dat")))
-                if tof_files:
-                    first_file = tof_files[n_start] if n_start < len(tof_files) else tof_files[0]
-                    with open(first_file, 'r') as f:
-                        n_lines = sum(1 for line in f if not line.startswith('#'))
-                    logger.info(f"N lines in TOF file: {n_lines}")
-            except Exception as e:
-                logger.debug(f"Could not count lines in TOF file: {e}")
-            
-            self.progress.emit(0)
-            
-            # Fold CNT data (all processing on CNT)
-            fAVG = self.fold_twoway(AVG[n_start:n_stop], Npts)
-            fCNT = self.fold_twoway(CNT[n_start:n_stop], Npts)
-            logger.info(f"Shape of the data matrix: {fCNT.shape}")
-            self.progress.emit(15)
-
-            # Edge detection range - now configurable
-            edge_tof_min = float(self.params.get("edge_tof_min", 360))
-            edge_tof_max = float(self.params.get("edge_tof_max", 395))
-            edge_level = float(self.params.get("edge_level", 35))
-            
-            col0 = max(0, min(int(edge_tof_min * POINTS_PER_NS), fCNT.shape[1]-1))
-            col1 = max(col0+1, min(int(edge_tof_max * POINTS_PER_NS), fCNT.shape[1]))
-            
-            logger.info(f"Edge detection TOF range: {edge_tof_min} ns to {edge_tof_max} ns")
-            logger.info(f"Edge detection level: {edge_level}")
-            
-            edge_positions, fitted_edge = self.find_pump_charge(t_fs, fCNT[:, col0:col1], edge_level)
-            self.progress.emit(35)
-
-            # Use np.roll-based correction (matches reference notebook)
-            rfCNT = self.correct_pump_charge(fCNT, edge_positions)
-            rfAVG = self.correct_pump_charge(fAVG, edge_positions)
-            self.progress.emit(55)
-
-            # Get TOF range for fitting from parameters
-            fit_tof_min = float(self.params.get("fit_tof_min", 370))
-            fit_tof_max = float(self.params.get("fit_tof_max", 400))
-            
-            # Calculate TOF indices
-            si1 = int(fit_tof_min * POINTS_PER_NS)
-            si2 = int(fit_tof_max * POINTS_PER_NS)
-            
-            # Clamp to valid range
-            si1 = max(0, min(si1, rfCNT.shape[1]-1))
-            si2 = max(si1+1, min(si2, rfCNT.shape[1]))
-            
-            logger.info(f"Fitting TOF range: {fit_tof_min} ns to {fit_tof_max} ns")
-            logger.info(f"TOF indices for fitting: {si1} to {si2}")
-            
-            # Sum over TOF range - ON CNT DATA
-            S = np.sum(rfCNT[:, si1:si2], axis=1)
-            self.progress.emit(65)
-          
-            # Calculate data-driven initial guesses
-            S_max = np.max(S)
-            S_min = np.min(S)
-            
-            # Better baseline estimation: use data well before/after peak
-            if len(S) > 20:
-                S_baseline = np.mean(np.concatenate([S[:10], S[-10:]]))
-            else:
-                S_baseline = np.median(S[S < np.percentile(S, 10)])
-
-            # Find t0: where signal reaches 50% of maximum
-            threshold_low = S_baseline + 0.2 * (S_max - S_baseline)
-            threshold_high = S_baseline + 0.8 * (S_max - S_baseline)
-            
-            idx_low = np.where(S > threshold_low)[0]
-            idx_high = np.where(S > threshold_high)[0]
-            
-            if len(idx_low) > 0:
-                t0_guess = t_fs[idx_low[0]]
-            else:
-                t0_guess = t_fs[np.argmax(S)] - 100  # fallback: 100 fs before peak
-            
-            # Find peak position
-            t_peak_idx = np.argmax(S)
-            t_peak = t_fs[t_peak_idx]
-            
-            # Estimate decay time from half-life AFTER peak
-            after_peak_mask = t_fs > t_peak
-            if np.sum(after_peak_mask) > 5:
-                S_after = S[after_peak_mask]
-                t_after = t_fs[after_peak_mask]
-                half_max_after = (S_max + S_baseline) / 2
-                
-                # Find where signal drops to half max
-                idx_half = np.where(S_after < half_max_after)[0]
-                if len(idx_half) > 0:
-                    t_half = t_after[idx_half[0]]
-                    # Decay time ~ (t_half - t_peak) / ln(2) for exponential
-                    t1_guess = (t_half - t_peak) / 0.693
-                    t1_guess = max(t1_guess, 10)  # at least 10 fs
-                else:
-                    # No decay observed - signal stays high
-                    t1_guess = (t_fs[-1] - t_peak) * 2  # very slow
-            else:
-                t1_guess = 500  # default fallback
-
-            # Estimate IRF from rise time (10% to 90%)
-            rise_time = None
-            if len(idx_low) > 0 and len(idx_high) > 0:
-                rise_time = abs(t_fs[idx_high[0]] - t_fs[idx_low[0]])
-                # IRF sigma ~ rise_time / 2.2 for Gaussian
-                sig_guess = max(rise_time / 2.2, 20)
-            else:
-                sig_guess = 50  # default
-            
-            # If sig and t1 are too similar, they'll compete - prefer faster sig
-            if abs(sig_guess - t1_guess) < 50 and sig_guess > 50:
-                sig_guess = min(sig_guess, t1_guess / 2)
-                logger.info(f"Adjusted sig to avoid degeneracy with t1")
-
-            # Scale amplitudes to data
-            A_scale = S_max - S_baseline
-
-            # Log what we found
-            logger.info(f"Data analysis: S_max={S_max:.2e}, S_baseline={S_baseline:.2e}")
-            logger.info(f"  Peak at t={t_peak:.1f} fs, t0_guess={t0_guess:.1f} fs")
-            logger.info(f"  Rise time={rise_time:.1f} fs → sig_guess={sig_guess:.1f} fs" if rise_time else f"  sig_guess={sig_guess:.1f} fs (default)")
-            logger.info(f"  Decay t1_guess={t1_guess:.1f} fs")
-
-            # Initial guesses for fitting
-            if model_name == "one_exp_decay":
-                p0 = [
-                    t0_guess,
-                    sig_guess,
-                    t1_guess,
-                    A_scale,           # A1: all signal in decay (no step)
-                    S_baseline
-                ]
-                logger.info(f"Initial guess (one_exp_decay): t0={p0[0]:.1f}, sig={p0[1]:.1f}, t1={p0[2]:.1f}")
-                logger.info(f"  A1={p0[3]:.2e}, B={p0[4]:.2e}")
-                
-            elif model_name == "one_exp":
-                p0 = [
-                    t0_guess,
-                    sig_guess,
-                    t1_guess,
-                    0.7 * A_scale,      # A1: most signal in decay
-                    0.3 * A_scale,      # A3: some permanent signal
-                    S_baseline
-                ]
-                logger.info(f"Initial guess (one_exp): t0={p0[0]:.1f}, sig={p0[1]:.1f}, t1={p0[2]:.1f}")
-                logger.info(f"  A1={p0[3]:.2e}, A3={p0[4]:.2e}, B={p0[5]:.2e}")
-            else:  # two_exp
-                # For two_exp: split into fast and slow components
-                p0 = [
-                    t0_guess,
-                    sig_guess,
-                    t1_guess * 0.3,     # t1: fast component (30% of single-exp guess)
-                    t1_guess * 3,       # t2: slow component (3x single-exp guess)
-                    0.4 * A_scale,      # A1: fast amplitude
-                    0.3 * A_scale,      # A2: slow amplitude
-                    0.3 * A_scale,      # A3: step
-                    S_baseline
-                ]
-                logger.info(f"Initial guess (two_exp): t0={p0[0]:.1f}, sig={p0[1]:.1f}, t1={p0[2]:.1f}, t2={p0[3]:.1f}")
-                logger.info(f"  A1={p0[4]:.2e}, A2={p0[5]:.2e}, A3={p0[6]:.2e}, B={p0[7]:.2e}")
-            
-            # ACTUAL CURVE FITTING
-            p_full = None
-            pcov = None
-            perr = None
-            fit_success = False
-            
-            try:
-                if model_name == "one_exp_decay":
-                    fitfunc = AnalysisWindow.one_exp_decay
-                    # t0, sig, t1, A1, B (no A3!)
-                    lower_bounds = [-1000, 1, 1, 0, -np.inf]
-                    upper_bounds = [1000, 1000, 100000, np.inf, np.inf]
-                    
-                elif model_name == "one_exp":
-                    fitfunc = AnalysisWindow.one_exp
-                    # t0, sig, t1, A1, A3, B
-                    lower_bounds = [-1000, 1, 1, 0, 0, -np.inf]
-                    upper_bounds = [1000, 1000, 100000, np.inf, np.inf, np.inf]
-                else:  # two_exp
-                    fitfunc = AnalysisWindow.two_exp
-                    # t0, sig, t1, t2, A1, A2, A3, B
-                    lower_bounds = [-1000, 1, 1, 1, 0, 0, 0, -np.inf]
-                    upper_bounds = [1000, 1000, 100000, 100000, np.inf, np.inf, np.inf, np.inf]   
-                
-                # Perform the fit with better algorithm settings
-                p_full, pcov = curve_fit(
-                    fitfunc, 
-                    t_fs, 
-                    S, 
-                    p0, 
-                    bounds=(lower_bounds, upper_bounds),
-                    maxfev=50000,           # More iterations
-                    method='trf',           # Trust Region Reflective (better for bounds)
-                    ftol=1e-12,             # Tighter tolerance
-                    xtol=1e-12,
-                    verbose=2               # Show fitting progress
-                )
-                logger.info(f"Fit converged after optimization")
-                perr = np.sqrt(np.diag(pcov))
-                fit_success = True
-                
-                logger.info(f"Fit successful with model: {model_name}")
-                logger.info(f"Fitted parameters: {p_full}")
-                logger.info(f"Parameter errors: {perr}")
-                
-            except Exception as e:
-                logger.warning(f"Curve fitting failed: {e}, using initial guesses")
-                p_full = np.asarray(p0, dtype=float)
-                perr = np.zeros_like(p_full)
-            
-            self.progress.emit(80)
-
-            # FFT on RAW CNT data (before folding, like notebook)
-            fft_result = None
-            if fft_requested:
-                # Get FFT parameters
-                fft_file_start = int(self.params.get("fft_file_start", 0))
-                fft_file_end = int(self.params.get("fft_file_end", n_tof_files))
-                fft_tof_min = float(self.params.get("fft_tof_min", 100))
-                fft_tof_max = float(self.params.get("fft_tof_max", 5600))
-                
-                # Clamp file indices
-                fft_file_start = max(0, min(fft_file_start, n_tof_files-1))
-                fft_file_end = max(fft_file_start+1, min(fft_file_end, n_tof_files))
-                
-                # Calculate TOF indices for FFT
-                fft_ind1 = max(0, min(int(fft_tof_min * POINTS_PER_NS), CNT.shape[1]-1))
-                fft_ind2 = max(fft_ind1+1, min(int(fft_tof_max * POINTS_PER_NS), CNT.shape[1]))
-                
-                logger.info(f"FFT file range: {fft_file_start} to {fft_file_end}")
-                logger.info(f"FFT TOF range: {fft_tof_min} ns to {fft_tof_max} ns")
-                logger.info(f"FFT TOF indices: {fft_ind1} to {fft_ind2}")
-                
-                # Use RAW CNT data (not folded or corrected)
-                raw_cnt_slice = CNT[n_start+fft_file_start:n_start+fft_file_end, fft_ind1:fft_ind2]
-                time_series = np.sum(raw_cnt_slice, axis=1)
-                
-                logger.info(f"FFT using {len(time_series)} time points")
-                
-                # Perform FFT
-                sig = time_series - np.mean(time_series)
-                N = sig.size
-                spec = np.fft.fft(sig)
-                freq_bins = np.arange(N)
-                power = np.abs(spec)
-                fft_result = {"freq_bins": freq_bins, "power": power, "N": N}
-                
-                logger.info(f"FFT: N={N} points")
-            
-            self.progress.emit(90)
-
-            out = {
-                "fAVG": fAVG,
-                "fCNT": fCNT,
-                "rfCNT": rfCNT,
-                "rfAVG": rfAVG,
-                "edge_positions": edge_positions,
-                "fitted_edge": fitted_edge,
-                "S": S,
-                "p": p_full,
-                "pcov": pcov,
-                "perr": perr,
-                "fit_success": fit_success,
-                "t_fs": t_fs,
-                "fft": fft_result,
-                "model_name": model_name,
-                "Npts": len(t_fs) if hasattr(t_fs, '__len__') else 1,
-            }
-            self.progress.emit(100)
-            self.finished.emit(out)
+            self.finished.emit(self._analyse())
         except Exception as e:
             logger.exception("AnalysisWorker failed")
             self.finished.emit({"error": str(e)})
 
+    def _analyse(self):
+        P = self.params
+        AVG = np.asarray(self.data["analog"])
+        CNT = np.asarray(self.data["counting"])
+        TOF = np.asarray(self.data["tof"], dtype=float)
+        n_files = AVG.shape[0]
+        n_start = max(0, int(P.get("n_start", 0)))
+        n_stop = min(n_files, int(P.get("n_stop", n_files)))
+        if n_stop <= n_start:
+            raise ValueError(f"Stop file index ({n_stop}) must be larger than start ({n_start}); "
+                             f"{n_files} files are loaded.")
+        model_name = P.get("model", "two_exp")
+        if model_name not in FIT_MODELS:
+            raise ValueError(f"Unknown fit model '{model_name}'")
+        notes = []
+        if P.get("baseline_note"):
+            notes.append(P["baseline_note"])
+        logger.info("=== ANALYSIS STARTED ===")
+        self.progress.emit(5)
+
+        # --- 1. delays (log.dat) and folding of the round trips ------------
+        LOG = read_log(self.folder)
+        l0 = float(P.get("l0_mm", GLOBAL_SETTINGS["fit"].get("t0_fixed_mm", 142.378)))
+        directions = P.get("directions", "both")
+        off = int(self.data.get("first_file_number", 0))
+        layout, sel, counts, n_sweeps, labtime, layout_info = None, None, None, None, None, []
+        if LOG is None:
+            t_fs = np.arange(n_stop - n_start, dtype=float)
+            t_unit = "file"
+            scan_ids = []
+            fAVG = AVG[n_start:n_stop].astype(float)
+            fCNT = CNT[n_start:n_stop].astype(float)
+            notes.append("log.dat not found: no folding, delay axis = file number")
+        else:
+            t_unit = "fs"
+            labtime = LOG[:, 1] - LOG[0, 1]
+            layout = scan_layout(LOG, off, n_files, l0)
+            layout_info = describe_layout(layout)
+            if layout["n_valid"] < n_files:
+                notes.append(f"{n_files - layout['n_valid']} files have no line in log.dat and are not used")
+            scan_ids, sel, scan_notes = select_files(layout, n_start, n_stop, P.get("scans", "all"), directions)
+            notes += scan_notes
+            t_fs, fAVG, counts, n_sweeps = fold_by_position(AVG, layout, sel)
+            _, fCNT, _, _ = fold_by_position(CNT, layout, sel)
+            logger.info(f"Folded scans {scan_ids} ({directions}): {t_fs.size} delays from {n_sweeps} sweeps")
+        Npts = t_fs.size
+        self.progress.emit(30)
+
+        # --- 2. space-charge correction -----------------------------------
+        c0, c1 = tof_window(TOF, P.get("edge_tof_min", 360), P.get("edge_tof_max", 395))
+        level = float(P.get("edge_level", 35))
+        sc_applied = bool(P.get("sc_correction", True))
+        edge_fit = edge_raw = sc_params = None
+        sc_ok = None
+        if sc_applied:
+            edge_fit, edge_raw, sc_params, sc_ok = find_pump_charge(t_fs, fCNT[:, c0:c1], level)
+            if not sc_ok:
+                notes.append("space-charge edge fit failed: no correction applied")
+            rfCNT = correct_pump_charge(fCNT, edge_fit)
+            rfAVG = correct_pump_charge(fAVG, edge_fit)
+        else:
+            rfCNT = fCNT.copy()
+            rfAVG = fAVG.copy()
+
+        # forward and backward sweeps folded on their own, same correction, same scale:
+        # if the fold is right, their dynamics lie on top of each other
+        sweeps = {}
+        if layout is not None and directions == "both":
+            use_sc = sc_applied and sc_ok
+            for name, dmask in (("forward", sel & layout["forward"]), ("backward", sel & ~layout["forward"])):
+                if dmask.any():
+                    td, Fd, _, nd = fold_by_position(CNT, layout, dmask)
+                    Rd = shift_rows(Fd, td, edge_fit[0] if use_sc else 0.0, sc_params if use_sc else None)
+                    sweeps[name] = {"t": td, "rfCNT": Rd * (n_sweeps / nd), "n_sweeps": nd}
+        self.progress.emit(55)
+
+        # --- 3. dynamics in the fit window --------------------------------
+        s1, s2 = tof_window(TOF, P.get("fit_tof_min", 370), P.get("fit_tof_max", 400))
+        S = np.sum(rfCNT[:, s1:s2], axis=1)
+        fit = fit_dynamics(t_fs, S, model_name)
+        if not fit["success"]:
+            notes.append(f"fit did not converge ({fit['message']}); the curve shown is the starting guess")
+        self.progress.emit(80)
+
+        # --- 4. FFT over lab time (raw, unfolded files) -------------------
+        fft_result = None
+        if P.get("fft", True):
+            channel = P.get("fft_channel", "AVG")
+            M = AVG if channel == "AVG" else CNT
+            a = max(0, min(int(P.get("fft_file_start", 0)), n_files - 1))
+            b = max(a + 2, min(int(P.get("fft_file_end", n_files)), n_files))
+            b = min(b, n_files)
+            f1, f2 = tof_window(TOF, P.get("fft_tof_min", 100), P.get("fft_tof_max", 500))
+            series = np.sum(M[a:b, f1:f2], axis=1)
+            spec = np.fft.fft(series - np.mean(series))
+            dt = None
+            if labtime is not None and labtime.size >= off + b and b - a > 1:
+                dt = float(np.mean(np.diff(labtime[off + a:off + b])))
+            fft_result = {"freq_bins": np.arange(series.size), "power": np.abs(spec), "N": int(series.size),
+                          "dt": dt, "channel": channel, "files": (a, b)}
+        self.progress.emit(95)
+
+        return {
+            "fAVG": fAVG, "fCNT": fCNT, "rfAVG": rfAVG, "rfCNT": rfCNT,
+            "edge_raw": edge_raw, "edge_fit": edge_fit, "sc_params": sc_params,
+            "sc_ok": sc_ok, "sc_applied": sc_applied, "edge_window": (c0, c1), "edge_level": level,
+            "fit_window": (s1, s2), "S": S,
+            "p": fit["p"], "perr": fit["perr"], "pcov": fit["pcov"], "p0": fit["p0"],
+            "fit_success": fit["success"], "fit_message": fit["message"],
+            "t_fs": t_fs, "t_unit": t_unit, "fft": fft_result, "model_name": model_name,
+            "Npts": int(Npts), "scan_ids": scan_ids, "n_start": n_start, "n_stop": n_stop,
+            "notes": notes, "directions": directions, "counts": counts, "n_sweeps": n_sweeps,
+            "sweeps": sweeps, "layout_info": layout_info,
+        }
+
+
+
+# ============================================================================
+# Pop-up input dialogs: every number the user has to choose is asked here,
+# with an explanation of what it does and, where useful, a live preview.
+# ============================================================================
+
+MODEL_HELP = {
+    "one_exp_decay": "A1·G(t1) + B: one decay back to the baseline.",
+    "one_exp": "A1·G(t1) + A3·step + B: one decay plus a long-lived step.",
+    "two_exp": "A1·G(t1) + A2·G(t2) + A3·step + B: fast and slow decay plus a step.",
+    "two_exp1": "A1·G(t1) + A2·G(t2) + B: fast and slow decay, no step (the notebook's MODEL).",
+}
+MODEL_INTRO = ("G(τ) is an exponential decay starting at t0, convolved with a Gaussian of width sig "
+               "(the cross-correlation); 'step' is a Gaussian-smoothed step at t0; B is the signal before t0.")
+
+_HELP_CSS = "color:#555; font-size:11px;"
+_INFO_CSS = "QLabel { background:#f4f6f8; border:1px solid #d5dbe1; padding:6px; }"
+
+
+class FieldForm(QWidget):
+    """Labelled input fields, each followed by a one-line explanation."""
+    changed = pyqtSignal()
+
+    def __init__(self, fields, parent=None):
+        super().__init__(parent)
+        self.widgets, self.kinds, self._suggest = {}, {}, {}
+        grid = QGridLayout(self)
+        grid.setColumnStretch(1, 1)
+        row = 0
+        for f in fields:
+            key, kind = f["key"], f.get("kind", "float")
+            if kind == "float":
+                w = QDoubleSpinBox()
+                w.setRange(f.get("min", -1e12), f.get("max", 1e12))
+                w.setDecimals(f.get("decimals", 2))
+                w.setSingleStep(f.get("step", 1.0))
+                w.setValue(_safe_float(f.get("value", 0.0)))
+                if f.get("suffix"):
+                    w.setSuffix(" " + f["suffix"])
+                w.valueChanged.connect(lambda *_: self.changed.emit())
+            elif kind == "int":
+                w = QSpinBox()
+                w.setRange(int(f.get("min", 0)), int(f.get("max", 10**9)))
+                w.setValue(int(f.get("value", 0)))
+                if f.get("suffix"):
+                    w.setSuffix(" " + f["suffix"])
+                w.valueChanged.connect(lambda *_: self.changed.emit())
+            elif kind == "text":
+                w = QLineEdit(str(f.get("value", "")))
+                w.textChanged.connect(lambda *_: self.changed.emit())
+            elif kind == "choice":
+                w = QComboBox()
+                w.addItems(list(f["choices"]))
+                w.setCurrentText(str(f.get("value", "")))
+                w.currentTextChanged.connect(lambda *_: self.changed.emit())
+            elif kind == "bool":
+                w = QCheckBox(f["label"])
+                w.setChecked(bool(f.get("value", False)))
+                w.stateChanged.connect(lambda *_: self.changed.emit())
+            else:
+                raise ValueError(f"unknown field kind {kind}")
+            self.widgets[key] = w
+            self.kinds[key] = kind
+            if kind == "bool":
+                grid.addWidget(w, row, 0, 1, 3)
+            else:
+                grid.addWidget(QLabel(f["label"]), row, 0)
+                grid.addWidget(w, row, 1)
+            if f.get("suggest"):
+                b = QPushButton("Use suggestion")
+                b.setEnabled(False)
+                b.clicked.connect(lambda _=False, k=key: self._use_suggestion(k))
+                grid.addWidget(b, row, 2)
+                self._suggest[key] = [b, None]
+            row += 1
+            if f.get("help"):
+                h = QLabel(f["help"])
+                h.setWordWrap(True)
+                h.setTextFormat(Qt.RichText)
+                h.setStyleSheet(_HELP_CSS)
+                grid.addWidget(h, row, 0, 1, 3)
+                row += 1
+
+    def value(self, key):
+        w, kind = self.widgets[key], self.kinds[key]
+        if kind in ("float", "int"):
+            return w.value()
+        if kind == "text":
+            return w.text()
+        if kind == "choice":
+            return w.currentText()
+        return w.isChecked()
+
+    def values(self):
+        return {k: self.value(k) for k in self.widgets}
+
+    def set_value(self, key, v):
+        w, kind = self.widgets[key], self.kinds[key]
+        if kind == "float":
+            w.setValue(float(v))
+        elif kind == "int":
+            w.setValue(int(v))
+        elif kind == "text":
+            w.setText(str(v))
+        elif kind == "choice":
+            w.setCurrentText(str(v))
+        else:
+            w.setChecked(bool(v))
+
+    def set_suggestion(self, key, v, text=None):
+        b = self._suggest[key][0]
+        self._suggest[key][1] = v
+        b.setEnabled(v is not None)
+        b.setText(text or ("Use suggestion" if v is None else f"Use {v:.4g}"))
+
+    def _use_suggestion(self, key):
+        v = self._suggest[key][1]
+        if v is not None:
+            self.set_value(key, v)
+
+
+class FormBody(QWidget):
+    """Explanation + fields + info box + optional preview plot."""
+
+    def __init__(self, intro, fields, preview=False, on_change=None, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lab = QLabel(intro)
+        lab.setWordWrap(True)
+        lab.setTextFormat(Qt.RichText)
+        lay.addWidget(lab)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        lay.addWidget(line)
+        self.form = FieldForm(fields)
+        lay.addWidget(self.form)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setTextFormat(Qt.RichText)
+        self.info.setStyleSheet(_INFO_CSS)
+        self.info.setVisible(False)
+        lay.addWidget(self.info)
+        self.canvas = None
+        if preview:
+            self.figure = Figure(figsize=(6, 2.6), dpi=100, layout="constrained")
+            self.canvas = FigureCanvas(self.figure)
+            self.canvas.setMinimumHeight(220)
+            self.ax = self.figure.add_subplot(111)
+            lay.addWidget(self.canvas)
+        lay.addStretch()
+        self.on_change = on_change
+        self.form.changed.connect(self.refresh)
+
+    def refresh(self):
+        if self.on_change is None:
+            return
+        try:
+            self.on_change(self)
+        except Exception as e:
+            logger.exception("Dialog preview failed")
+            self.set_info(f"<span style='color:#a00'>Cannot evaluate these settings: {e}</span>")
+
+    def set_info(self, html):
+        self.info.setText(html)
+        self.info.setVisible(bool(html))
+
+    def draw(self):
+        if self.canvas is not None:
+            self.canvas.draw_idle()
+
+
+def _scrolled(widget):
+    sc = QScrollArea()
+    sc.setWidget(widget)
+    sc.setWidgetResizable(True)
+    sc.setFrameShape(QFrame.NoFrame)
+    return sc
+
+
+class FormDialog(QDialog):
+    """Modal pop-up asking for a few numbers, with explanations."""
+
+    def __init__(self, parent, title, intro, fields, preview=False, on_change=None, validate=None, ok_text="OK"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(620)
+        self._validate = validate
+        lay = QVBoxLayout(self)
+        self.body = FormBody(intro, fields, preview, on_change)
+        lay.addWidget(_scrolled(self.body))
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText(ok_text)
+        buttons.accepted.connect(self._try_accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self.body.refresh()
+
+    def _try_accept(self):
+        msg = self._validate(self.body) if self._validate else None
+        if msg:
+            QMessageBox.warning(self, self.windowTitle(), msg)
+            return
+        self.accept()
+
+    def values(self):
+        return self.body.form.values()
+
+
+class FormPage(QWizardPage):
+    def __init__(self, title, intro, fields, preview=False, on_change=None, validate=None):
+        super().__init__()
+        self.setTitle(title)
+        lay = QVBoxLayout(self)
+        self.body = FormBody(intro, fields, preview, on_change)
+        lay.addWidget(_scrolled(self.body))
+        self._validate = validate
+
+    def initializePage(self):
+        self.body.refresh()
+
+    def validatePage(self):
+        msg = self._validate(self.body) if self._validate else None
+        if msg:
+            QMessageBox.warning(self, self.title(), msg)
+            return False
+        return True
+
+    def values(self):
+        return self.body.form.values()
+
+
+def tof_preview_window(TOF, lo, hi, pad=25.0):
+    return tof_window(TOF, min(lo, hi) - pad, max(lo, hi) + pad)
+
+
+def draw_dynamics_preview(body, TOF, t_fs, M, label):
+    """Pump-probe difference spectrum (later minus earliest delays) with the dynamics window shaded."""
+    v = body.form.values()
+    s1, s2 = tof_window(TOF, v["fit_tof_min"], v["fit_tof_max"])
+    p1, p2 = tof_preview_window(TOF, v["fit_tof_min"], v["fit_tof_max"], pad=40.0)
+    t = np.asarray(t_fs, float)
+    early = t <= np.percentile(t, 15)
+    if early.all() or not early.any():
+        early = np.arange(t.size) < max(1, t.size // 7)
+    diff = M[~early].mean(axis=0) - M[early].mean(axis=0)
+    S = M[:, s1:s2].sum(axis=1)
+    ax = body.ax
+    ax.clear()
+    ax.plot(TOF[p1:p2], diff[p1:p2], "k-", lw=1)
+    ax.axhline(0, color="0.6", lw=0.6)
+    ax.axvspan(TOF[s1], TOF[s2 - 1], color="tab:orange", alpha=0.25, label="dynamics window")
+    ax.set_xlabel("TOF (ns)")
+    ax.set_ylabel("later − earliest delays")
+    ax.set_title(f"Pump-induced change ({label})", fontsize=9)
+    ax.legend(fontsize=7, loc="upper right")
+    body.draw()
+    body.set_info(
+        f"Window {TOF[s1]:.1f}–{TOF[s2 - 1]:.1f} ns = {s2 - s1} samples. "
+        f"Summed counts per delay: {S.min():.4g} to {S.max():.4g}.<br>"
+        f"<b>{v['model']}</b>: {MODEL_HELP[v['model']]}<br><span style='{_HELP_CSS}'>{MODEL_INTRO}</span>")
+
+
+def dynamics_fields(fit_min, fit_max, model):
+    return [
+        dict(key="fit_tof_min", label="Window start", suffix="ns", value=fit_min, min=0, max=1e6, decimals=1,
+             help="The dynamics S(t) is the sum of the corrected CNT over this TOF window, for each delay "
+                  "(notebook: S = sum(rfCNT[:, si1:si2], axis=1)). Choose it where the pump-induced change "
+                  "in the plot below is large. A sum over a window needs no Jacobian: the same electrons "
+                  "are counted whether the window is given in TOF or in energy."),
+        dict(key="fit_tof_max", label="Window end", suffix="ns", value=fit_max, min=0, max=1e6, decimals=1),
+        dict(key="model", kind="choice", label="Fit model", value=model, choices=list(FIT_MODELS),
+             help="Starting values are read off the data (baseline, amplitude and its sign, t0, rise and decay "
+                  "times), so no numbers have to be guessed."),
+    ]
+
+
+def make_refit_dialog(parent, TOF, t_fs, rfCNT, fit_min, fit_max, model):
+    intro = ("<b>Refit the dynamics</b><br>Choose the TOF window to sum and the model to fit. "
+             "The space-charge correction and the folding are kept from the last run.")
+    return FormDialog(parent, "Refit dynamics", intro, dynamics_fields(fit_min, fit_max, model), preview=True,
+                      on_change=lambda b: draw_dynamics_preview(b, TOF, t_fs, rfCNT, "corrected data"),
+                      validate=lambda b: None if b.form.value("fit_tof_max") > b.form.value("fit_tof_min")
+                      else "The window end must be larger than its start.",
+                      ok_text="Fit")
+
+
+class AnalysisWizard(QWizard):
+    """Asks for every analysis setting in turn, explaining each step of the notebook."""
+
+    def __init__(self, parent, folder, data, defaults):
+        super().__init__(parent)
+        self.setWindowTitle("Analysis set-up")
+        self.setWizardStyle(QWizard.ClassicStyle)
+        self.setMinimumSize(760, 700)
+        self.setButtonText(QWizard.FinishButton, "Run analysis")
+        self.folder = folder
+        self.data = data
+        self.TOF = np.asarray(data["tof"], float)
+        self.n_files = int(data["analog"].shape[0])
+        self.LOG = read_log(folder)
+        self._fold_cache = {}
+        d = defaults
+
+        # ---- 1. delays and scans
+        p1_intro = (
+            "<b>Step 1 of 4 – delays and scans</b><br>"
+            "A <b>scan</b> is one round trip of the delay stage: a forward sweep and the way back, e.g. 300 "
+            "steps. log.dat holds one line per file (TOF_n = line n): the step counter, which restarts with "
+            "every scan, the lab time and the measured stage position l. Each scan is <b>folded on itself</b>: "
+            "every file is put at its measured delay t = 2·(l − l0)/c and averaged with the files at the same "
+            "stage position, from both sweeps and all selected scans. This works whatever the turning point "
+            "and the backlash do, unlike reversing the second half by file number.")
+        self.p1 = FormPage("Delays and scans", p1_intro, [
+            dict(key="l0_mm", label="Time zero l0", suffix="mm", value=d["l0_mm"], min=-1000, max=1000,
+                 decimals=4, step=0.001,
+                 help="Stage position at zero delay. 1 µm of stage moves the delay by 6.67 fs. "
+                      "After a fit, the summary suggests a corrected l0 = l0 + c·t0/2."),
+            dict(key="n_start", kind="int", label="First file", value=d["n_start"], min=0, max=10**7,
+                 help="Files before it are ignored (e.g. a warm-up period)."),
+            dict(key="n_stop", kind="int", label="Last file (excluded)", value=min(d["n_stop"], self.n_files),
+                 min=1, max=10**7, help="Only scans that lie completely between these two files are used, "
+                                         "unless you list an unfinished scan explicitly."),
+            dict(key="scans", kind="text", label="Scans", value=d["scans"],
+                 help="'all', or a list of round trips, e.g. 1-3,5. Scan 1 is the first round trip in "
+                      "log.dat (forward and back)."),
+            dict(key="directions", kind="choice", label="Sweeps", value=d.get("directions", "both"),
+                 choices=list(DIRECTIONS),
+                 help="'both' for the analysis. 'forward only' or 'backward only' to check one direction: "
+                      "after a run, the dynamics plot also shows both directions separately."),
+        ], preview=True, on_change=self._p1_change, validate=self._p1_validate)
+
+        # ---- 2. space charge
+        p2_intro = (
+            "<b>Step 2 of 4 – space-charge correction</b><br>"
+            "The pump's space charge shifts the whole spectrum in TOF near and after time zero. For each delay "
+            "the edge is the column where the folded CNT is closest to the level, inside the TOF window. "
+            "a·τ/(b+τ)+c is fitted to these edges, and each delay row is shifted back by the fitted edge "
+            "(notebook: find_pump_charge and correct_pump_charge).")
+        self.p2 = FormPage("Space-charge correction", p2_intro, [
+            dict(key="sc_correction", kind="bool", label="Apply the space-charge correction",
+                 value=d["sc_correction"]),
+            dict(key="edge_tof_min", label="Edge window start", suffix="ns", value=d["edge_tof_min"],
+                 min=0, max=1e6, decimals=1,
+                 help="Pick a window around a sharp edge of the spectrum that the pump moves."),
+            dict(key="edge_tof_max", label="Edge window end", suffix="ns", value=d["edge_tof_max"],
+                 min=0, max=1e6, decimals=1),
+            dict(key="edge_level", label="Level", value=d["edge_level"], decimals=2, step=10.0, suggest=True,
+                 help="Must lie on the slope of the edge, between the counts before and after it (the red line "
+                      "in the plot). It scales with the number of scans summed, so it changes when you fold a "
+                      "different number of scans. The suggestion is halfway between the 5th and 95th "
+                      "percentile in the window."),
+        ], preview=True, on_change=self._p2_change, validate=self._p2_validate)
+
+        # ---- 3. dynamics
+        p3_intro = ("<b>Step 3 of 4 – dynamics</b><br>The counts in a TOF window are summed for each delay and "
+                    "fitted with a rise-and-decay model.")
+        self.p3 = FormPage("Dynamics window and model", p3_intro,
+                           dynamics_fields(d["fit_tof_min"], d["fit_tof_max"], d["model"]),
+                           preview=True, on_change=self._p3_change,
+                           validate=lambda b: None if b.form.value("fit_tof_max") > b.form.value("fit_tof_min")
+                           else "The window end must be larger than its start.")
+
+        # ---- 4. FFT
+        p4_intro = ("<b>Step 4 of 4 – drifts in lab time (FFT)</b><br>For each raw file (not folded) the signal "
+                    "in a TOF window is summed, and the Fourier transform over the file number shows periodic "
+                    "drifts of the source or the pump (notebook: Fourier analysis).")
+        self.p4 = FormPage("FFT over lab time", p4_intro, [
+            dict(key="fft", kind="bool", label="Compute the FFT", value=d["fft"]),
+            dict(key="fft_channel", kind="choice", label="Channel", value=d["fft_channel"], choices=["AVG", "CNT"],
+                 help="AVG (analog average) as in the notebook, or CNT (counting)."),
+            dict(key="fft_file_start", kind="int", label="First file", value=d["fft_file_start"], min=0, max=10**7),
+            dict(key="fft_file_end", kind="int", label="Last file (excluded)",
+                 value=min(d["fft_file_end"], self.n_files), min=1, max=10**7),
+            dict(key="fft_tof_min", label="TOF window start", suffix="ns", value=d["fft_tof_min"], min=0,
+                 max=1e6, decimals=1),
+            dict(key="fft_tof_max", label="TOF window end", suffix="ns", value=d["fft_tof_max"], min=0,
+                 max=1e6, decimals=1),
+        ], on_change=self._p4_change,
+            validate=lambda b: None if b.form.value("fft_file_end") - b.form.value("fft_file_start") >= 3
+            else "The FFT needs at least 3 files.")
+
+        for p in (self.p1, self.p2, self.p3, self.p4):
+            self.addPage(p)
+
+    # ---- helpers
+    def _layout(self):
+        """Scan structure for the current l0 (None without log.dat)."""
+        if self.LOG is None:
+            return None
+        l0 = round(self.p1.body.form.value("l0_mm"), 6)
+        key = ("layout", l0)
+        if key not in self._fold_cache:
+            self._fold_cache[key] = scan_layout(self.LOG, self.data.get("first_file_number", 0), self.n_files, l0)
+        return self._fold_cache[key]
+
+    def _folded(self):
+        """(t_fs, folded CNT, scan_ids) for the step-1 choices; cached."""
+        v = self.p1.values()
+        key = (v["n_start"], v["n_stop"], v["scans"].strip(), v["directions"], round(v["l0_mm"], 6))
+        if key not in self._fold_cache:
+            CNT = np.asarray(self.data["counting"])
+            layout = self._layout()
+            if layout is None:
+                a, b = max(0, v["n_start"]), min(self.n_files, v["n_stop"])
+                if b <= a:
+                    raise ValueError("The last file must come after the first.")
+                self._fold_cache[key] = (np.arange(b - a, dtype=float), CNT[a:b].astype(float), [])
+            else:
+                ids, sel, _ = select_files(layout, v["n_start"], v["n_stop"], v["scans"], v["directions"])
+                t, F, _, _ = fold_by_position(CNT, layout, sel)
+                self._fold_cache[key] = (t, F, ids)
+        return self._fold_cache[key]
+
+    # ---- step 1
+    def _p1_change(self, body):
+        v = body.form.values()
+        lines = [f"{self.n_files} files loaded."]
+        layout = self._layout()
+        ax = body.ax
+        ax.clear()
+        if layout is None:
+            lines.append("No log.dat in this folder: the files are analysed one by one, without folding, "
+                         "and the delay axis is the file number.")
+            body.draw()
+            body.set_info("<br>".join(lines))
+            return
+        lines += describe_layout(layout)
+        sel = None
+        try:
+            ids, sel, notes = select_files(layout, v["n_start"], v["n_stop"], v["scans"], v["directions"])
+            lines.append(f"<b>Scans to fold: {_compact_ids(ids)}</b> ({int(sel.sum())} files, {v['directions']}).")
+            lines += notes
+        except ValueError as e:
+            lines.append(f"<span style='color:#a00'>{e}</span>")
+        files = np.arange(layout["n_valid"])
+        fwd = layout["forward"]
+        use = sel if sel is not None else np.zeros(files.size, bool)
+        t = layout["t_fs"]
+        ax.plot(files[~use], t[~use], ".", color="0.8", ms=2, label="not used")
+        ax.plot(files[use & fwd], t[use & fwd], ".", color="tab:blue", ms=3, label="forward")
+        ax.plot(files[use & ~fwd], t[use & ~fwd], ".", color="tab:red", ms=3, label="backward")
+        for r in layout["all_runs"]:
+            first = np.where(layout["run"] == r)[0]
+            if first.size:
+                ax.axvline(first[0], color="0.6", lw=0.5, ls=":")
+        ax.set_xlabel("file number (dotted: start of a scan)")
+        ax.set_ylabel("delay (fs)")
+        ax.legend(fontsize=7, loc="upper right", markerscale=3)
+        body.draw()
+        body.set_info("<br>".join(lines))
+
+    def _p1_validate(self, body):
+        try:
+            parse_scan_set(body.form.value("scans"))
+            self._folded()
+        except ValueError as e:
+            return str(e)
+        return None
+
+    # ---- step 2
+    def _p2_change(self, body):
+        v = body.form.values()
+        t_fs, F, _ = self._folded()
+        c0, c1 = tof_window(self.TOF, v["edge_tof_min"], v["edge_tof_max"])
+        W = F[:, c0:c1]
+        lo, hi = np.percentile(W, 5), np.percentile(W, 95)
+        body.form.set_suggestion("edge_level", float(np.round(0.5 * (lo + hi), 2)))
+        level = v["edge_level"]
+        i_early, i_late = int(np.argmin(t_fs)), int(np.argmax(t_fs))
+        edge = np.argmin(np.abs(W - level), axis=1)
+        p1, p2 = tof_preview_window(self.TOF, v["edge_tof_min"], v["edge_tof_max"])
+        ax = body.ax
+        ax.clear()
+        ax.plot(self.TOF[p1:p2], F[i_early, p1:p2], "b-", lw=1, label=f"earliest delay ({t_fs[i_early]:.0f})")
+        ax.plot(self.TOF[p1:p2], F[i_late, p1:p2], "g-", lw=1, label=f"latest delay ({t_fs[i_late]:.0f})")
+        ax.axvspan(self.TOF[c0], self.TOF[c1 - 1], color="0.85", zorder=0, label="edge window")
+        ax.axhline(level, color="r", ls="--", lw=1, label="level")
+        ax.set_xlabel("TOF (ns)")
+        ax.set_ylabel("folded CNT")
+        ax.legend(fontsize=7, loc="best")
+        body.draw()
+        lines = [f"Folded CNT in {self.TOF[c0]:.1f}–{self.TOF[c1 - 1]:.1f} ns: {W.min():.4g} to {W.max():.4g} "
+                 f"(5th–95th percentile {lo:.4g}–{hi:.4g})."]
+        lines.append(f"With this level the edge sits at {self.TOF[c0 + edge[i_early]]:.1f} ns at the earliest "
+                     f"delay and {self.TOF[c0 + edge[i_late]]:.1f} ns at the latest; over all delays it moves by "
+                     f"{int(np.ptp(edge))} samples.")
+        if not v["sc_correction"]:
+            lines.append("<b>Correction off</b>: the folded data are used as they are.")
+        elif not (W.min() < level < W.max()):
+            lines.append("<span style='color:#a00'>The level is outside the data in this window, so every "
+                         "delay would pick the window border.</span>")
+        body.set_info("<br>".join(lines))
+
+    def _p2_validate(self, body):
+        v = body.form.values()
+        if v["edge_tof_max"] <= v["edge_tof_min"]:
+            return "The edge window end must be larger than its start."
+        if not v["sc_correction"]:
+            return None
+        _, F, _ = self._folded()
+        c0, c1 = tof_window(self.TOF, v["edge_tof_min"], v["edge_tof_max"])
+        W = F[:, c0:c1]
+        if not (W.min() < v["edge_level"] < W.max()):
+            return (f"The level {v['edge_level']:.4g} is outside the folded counts in this window "
+                    f"({W.min():.4g} to {W.max():.4g}). Use the suggestion or switch the correction off.")
+        return None
+
+    # ---- step 3
+    def _p3_change(self, body):
+        t_fs, F, _ = self._folded()
+        draw_dynamics_preview(body, self.TOF, t_fs, F, "folded data, before the space-charge correction")
+
+    # ---- step 4
+    def _p4_change(self, body):
+        v = body.form.values()
+        a = max(0, min(v["fft_file_start"], self.n_files - 1))
+        b = max(a + 1, min(v["fft_file_end"], self.n_files))
+        lines = [f"{b - a} files ({a}–{b - 1}) → frequency bins 1 to {(b - a) // 2}."]
+        if self.LOG is not None and self.LOG.shape[0] >= b:
+            dt = float(np.mean(np.diff(self.LOG[a:b, 1])))
+            lines.append(f"Mean time per file from log.dat: {dt:.2f} s, so bin k is a period of "
+                         f"{(b - a) * dt:.0f} s / k.")
+        if not v["fft"]:
+            lines.append("<b>FFT off.</b>")
+        body.set_info("<br>".join(lines))
+
+    def params(self):
+        p = {}
+        for page in (self.p1, self.p2, self.p3, self.p4):
+            p.update(page.values())
+        return p
+
+
+def make_calibration_dialog(parent):
+    cal = GLOBAL_SETTINGS["calibration"]
+    intro = (
+        "<b>Energy calibration</b>, used by the KE and BE axes of the viewer and by the BE map of the "
+        "analysis.<br>KE = ½·mₑ·(L / (t − t₀))²  and  BE = hν − KE − W.<br>"
+        "On an energy axis the signal per TOF sample must be converted into a signal per eV with the "
+        "<b>Jacobian</b> |dt/dE| = (t − t₀)³ / (mₑ·L²), as in the notebook's KE spectrum. Without it, slow "
+        "electrons (low KE, high BE) come out far too weak compared with fast ones.")
+    fields = [
+        dict(key="harmonic", kind="int", label="Harmonic order", value=cal.get("HARMONIC", 0), min=0, max=999,
+             help="hν = harmonic × 1239.84 eV·nm / fundamental wavelength. Set 0 to type hν directly."),
+        dict(key="fundamental_nm", label="Fundamental wavelength", suffix="nm", value=cal.get("FUNDAMENTAL_NM", 795.0),
+             min=100, max=20000, decimals=1, help="Wavelength of the driving laser (e.g. 795 nm)."),
+        dict(key="photon_energy", label="Photon energy hν", suffix="eV", value=cal["PHOTON_ENERGY_EV"],
+             min=0, max=10000, decimals=3, help="Computed from the two lines above when the harmonic order is > 0."),
+        dict(key="tof_offset", label="TOF offset t₀", suffix="ns", value=cal["TOF_OFFSET_NS"], min=-1e4, max=1e4,
+             decimals=3, step=0.1,
+             help="Reading of the TOF axis at the moment the electrons are created (trigger delay; the "
+                  "notebook's TOF_shift). Samples before t₀ get no energy."),
+        dict(key="work_function", label="Work function / offset W", suffix="eV", value=cal["WORK_FUNCTION_EV"],
+             min=-100, max=100, decimals=3, step=0.05,
+             help="Subtracted in BE = hν − KE − W (spectrometer work function, the notebook's E0)."),
+        dict(key="flight_m", label="Flight length L", suffix="m", value=cal["FLIGHT_DISTANCE_M"], min=0.001,
+             max=100, decimals=4, step=0.001, help="Drift length of the spectrometer (0.768 m from Johan's thesis)."),
+        dict(key="jacobian", kind="bool", label="Apply the Jacobian (intensity per eV) on energy axes",
+             value=cal.get("JACOBIAN", True)),
+    ]
+
+    def on_change(body):
+        f = body.form
+        H = f.value("harmonic")
+        pe = f.widgets["photon_energy"]
+        if H > 0:
+            pe.blockSignals(True)
+            pe.setValue(PhysicalConstants.HC_EV_NM / f.value("fundamental_nm") * H)
+            pe.blockSignals(False)
+        pe.setEnabled(H == 0)
+        f.widgets["fundamental_nm"].setEnabled(H > 0)
+        tmp = CalibrationConstants(TOF_OFFSET_NS=f.value("tof_offset"), WORK_FUNCTION_EV=f.value("work_function"),
+                                   FLIGHT_DISTANCE_M=f.value("flight_m"), PHOTON_ENERGY_EV=f.value("photon_energy"))
+        rows = ["<tr><th>TOF (ns)</th><th>KE (eV)</th><th>BE (eV)</th><th>|dt/dE| (ns/eV)</th></tr>"]
+        for t in (250.0, 300.0, 400.0, 600.0, 1000.0):
+            ke = float(tof_to_ke(t, tmp))
+            be = float(tof_to_binding_energy(t, tmp.PHOTON_ENERGY_EV, tmp))
+            jac = float(tof_jacobian(t, tmp))
+            rows.append(f"<tr><td align='right'>{t:.0f}</td><td align='right'>{ke:.3f}</td>"
+                        f"<td align='right'>{be:.3f}</td><td align='right'>{jac:.2f}</td></tr>")
+        body.set_info("With these values:<table cellspacing='6'>" + "".join(rows) + "</table>")
+
+    def validate(body):
+        if body.form.value("photon_energy") <= 0:
+            return "The photon energy must be positive."
+        return None
+
+    return FormDialog(parent, "Energy calibration", intro, fields, on_change=on_change, validate=validate,
+                      ok_text="Apply")
+
+
+def calibration_from_values(v):
+    """Store dialog values in the settings (hν recomputed from harmonic and wavelength when H > 0)."""
+    cal = GLOBAL_SETTINGS["calibration"]
+    H = int(v.get("harmonic", cal.get("HARMONIC", 0)))
+    lam = float(v.get("fundamental_nm", cal.get("FUNDAMENTAL_NM", 795.0)))
+    hv = PhysicalConstants.HC_EV_NM / lam * H if H > 0 else float(v.get("photon_energy", cal["PHOTON_ENERGY_EV"]))
+    cal.update(HARMONIC=H, FUNDAMENTAL_NM=lam, PHOTON_ENERGY_EV=hv,
+               TOF_OFFSET_NS=float(v.get("tof_offset", cal["TOF_OFFSET_NS"])),
+               WORK_FUNCTION_EV=float(v.get("work_function", cal["WORK_FUNCTION_EV"])),
+               FLIGHT_DISTANCE_M=float(v.get("flight_m", cal["FLIGHT_DISTANCE_M"])),
+               JACOBIAN=bool(v.get("jacobian", cal.get("JACOBIAN", True))))
+    save_settings(GLOBAL_SETTINGS)
+
+
+def calibration_summary():
+    c = CalibrationConstants()
+    cal = GLOBAL_SETTINGS["calibration"]
+    src = (f"H{cal['HARMONIC']} of {cal['FUNDAMENTAL_NM']:.0f} nm" if int(cal.get("HARMONIC", 0)) > 0 else "typed")
+    return (f"hν = {c.PHOTON_ENERGY_EV:.3f} eV ({src})\nt₀ = {c.TOF_OFFSET_NS:.2f} ns, W = {c.WORK_FUNCTION_EV:.2f} eV, "
+            f"L = {c.FLIGHT_DISTANCE_M:.3f} m\nJacobian: {'on (per eV)' if c.JACOBIAN else 'off (per TOF sample)'}")
 
 class AnalysisWindow(QMainWindow):
     IMAGE_PLOTS = ["Raw Avg", "Folded", "SC Corrected", "SC Corr BE"]
     LINE_PLOTS = ["FFT", "Dynamics Log", "Dynamics Lin", "Residuals"]
     ALL_PLOTS = IMAGE_PLOTS + LINE_PLOTS
 
-    @staticmethod
-    def one_exp(t, t0, sig, t1, A1, A3, B):
-        dt = t - t0
-        sig = np.maximum(sig, 1e-10)
-        t1 = np.maximum(t1, 1e-10)
-        return A1*0.5*(1+erf((dt/sig - sig/t1)/np.sqrt(2)))*np.exp(-dt/t1) + A3*0.5*(1+erf(dt/sig/np.sqrt(2))) + B
-
-    @staticmethod
-    def two_exp(t, t0, sig, t1, t2, A1, A2, A3, B):
-        dt = t - t0
-        sig = np.maximum(sig, 1e-10)
-        t1, t2 = np.maximum(t1, 1e-10), np.maximum(t2, 1e-10)
-        return A1*0.5*(1+erf((dt/sig - sig/t1)/np.sqrt(2)))*np.exp(-dt/t1) + A2*0.5*(1+erf((dt/sig - sig/t2)/np.sqrt(2)))*np.exp(-dt/t2) + A3*0.5*(1+erf(dt/sig/np.sqrt(2))) + B
-
-    @staticmethod
-    def one_exp_decay(t, t0, sig, t1, A1, B):
-        """Single exponential decay back to baseline (no step component)"""
-        dt = t - t0
-        sig = np.maximum(sig, 1e-10)
-        t1 = np.maximum(t1, 1e-10)
-        return A1*0.5*(1+erf((dt/sig - sig/t1)/np.sqrt(2)))*np.exp(-dt/t1) + B
-
     def __init__(self, folder, data, main_window=None):
         super().__init__()
         self.setWindowTitle(f"Analysis: {os.path.basename(folder)}")
-        # Match main window sizing approach
         from PyQt5.QtWidgets import QDesktopWidget
         screen = QDesktopWidget().screenGeometry()
-        width = int(screen.width() * 0.85)
-        height = int(screen.height() * 0.80)
-        width = max(width, 1200)
-        height = max(height, 700)
+        width = max(int(screen.width() * 0.85), 1200)
+        height = max(int(screen.height() * 0.80), 700)
         self.resize(width, height)
         self.folder = folder
         self.data = data
         self.main_window = main_window
-        self.TOF = np.asarray(data["tof"])
+        self.TOF = np.asarray(data["tof"], dtype=float)
         self._last_analysis = None
         self._analysis_worker = None
-
         self._plot_artists = {}
-        self._axes_list = []
         self._artists_initialized = False
-        self._orig_positions = None
-        self._current_im_axes = {}
-        self._pan_state = {}
-
         self._setup_ui()
-        self._create_expert_dock()
 
+    # ------------------------------------------------------------------ UI
     def _setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QHBoxLayout(central)
-        
-        # LEFT PANEL:  controls
-        controls = self._create_controls()
-        main_layout.addLayout(controls, 1)
-        
-        # CENTER:  matplotlib canvas
-        self.figure = plt.figure(figsize=(12, 10))
+
+        controls_widget = QWidget()
+        controls_widget.setLayout(self._create_controls())
+        scroll = QScrollArea()
+        scroll.setWidget(controls_widget)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumWidth(300)
+        main_layout.addWidget(scroll, 1)
+
+        self.figure = Figure(figsize=(12, 10), dpi=100, layout="constrained")
         self.canvas = FigureCanvas(self.figure)
-        self.canvas.mpl_connect("scroll_event", self.on_scroll)
-        self.canvas.mpl_connect("button_press_event", self.on_press)
-        self.canvas.mpl_connect("motion_notify_event", self.on_motion)
-        self.canvas.mpl_connect("button_release_event", self.on_release)
         main_layout.addWidget(self.canvas, 4)
-        
-        # RIGHT PANEL: plot customization
-        customize_panel = self._create_customize_panel()
-        main_layout.addLayout(customize_panel, 1)
+
+        main_layout.addLayout(self._create_customize_panel(), 1)
+
+    @staticmethod
+    def _dspin(lo, hi, val, decimals=1, step=1.0):
+        s = QDoubleSpinBox()
+        s.setRange(lo, hi)
+        s.setDecimals(decimals)
+        s.setSingleStep(step)
+        s.setValue(_safe_float(val))
+        return s
 
     def _create_controls(self):
         v = QVBoxLayout()
+        an = GLOBAL_SETTINGS["analysis"]
 
-        # ==================== Analysis Parameters ====================
-        params = QGroupBox("Analysis parameters")
-        p = QGridLayout()
-        row = 0
+        grp = QGroupBox("Analysis")
+        g = QVBoxLayout()
+        intro = QLabel("Run analysis… asks for every setting in turn (delays and scans, space-charge "
+                       "correction, dynamics window and model, FFT), explains each one and shows a preview.")
+        intro.setWordWrap(True)
+        g.addWidget(intro)
+        self.btn_run = QPushButton("Run analysis…")
+        self.btn_run.clicked.connect(self.run_analysis)
+        g.addWidget(self.btn_run)
+        self.btn_refit = QPushButton("Refit…")
+        self.btn_refit.setToolTip("Change the dynamics window or the model and fit again")
+        self.btn_refit.clicked.connect(self.refit_only)
+        self.btn_refit.setEnabled(False)
+        g.addWidget(self.btn_refit)
+        self.btn_export_csv = QPushButton("Export fit to CSV")
+        self.btn_export_csv.clicked.connect(self._export_fit_to_csv)
+        self.btn_export_csv.setEnabled(False)
+        g.addWidget(self.btn_export_csv)
+        self.summary = QLabel("No analysis yet.")
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.RichText)
+        self.summary.setStyleSheet("QLabel { background:#f4f6f8; border:1px solid #d5dbe1; padding:5px; }")
+        g.addWidget(self.summary)
+        grp.setLayout(g)
+        v.addWidget(grp)
 
-        self.spin_l0 = QDoubleSpinBox()
-        self.spin_l0.setRange(-1000, 1000)
-        self.spin_l0.setDecimals(3)
-        self.spin_l0.setValue(_safe_float(GLOBAL_SETTINGS["fit"].get("t0_fixed_mm", 142.378)))
-        p.addWidget(QLabel("l0 (mm):"), row, 0)
-        p.addWidget(self.spin_l0, row, 1)
-        row += 1
+        # ---- display of the maps (view only, no effect on the analysis)
+        disp = QGroupBox("Maps (display only)")
+        g = QGridLayout()
+        self.spin_map_tof_min = self._dspin(0, 1e6, an.get("map_tof_min_ns", 200.0))
+        self.spin_map_tof_max = self._dspin(0, 1e6, an.get("map_tof_max_ns", 600.0))
+        self.spin_map_tof_min.setSuffix(" ns")
+        self.spin_map_tof_max.setSuffix(" ns")
+        self.chk_baseline = QCheckBox("Subtract earliest delay")
+        self.chk_baseline.setToolTip("Notebook 'Baseline subtraction': bsCNT = rfCNT - rfCNT[0].\n"
+                                     "Only the corrected maps change; the fit is not affected.")
+        self.chk_baseline.setChecked(bool(an.get("baseline_first_delay", False)))
+        self.chk_baseline.stateChanged.connect(lambda *_: (self._save_display(), self._redraw()))
+        g.addWidget(QLabel("TOF from:"), 0, 0); g.addWidget(self.spin_map_tof_min, 0, 1)
+        g.addWidget(QLabel("TOF to:"), 1, 0); g.addWidget(self.spin_map_tof_max, 1, 1)
+        g.addWidget(self.chk_baseline, 2, 0, 1, 2)
+        btn_redraw = QPushButton("Redraw maps")
+        btn_redraw.clicked.connect(lambda: (self._save_display(), self._redraw()))
+        g.addWidget(btn_redraw, 3, 0, 1, 2)
+        disp.setLayout(g)
+        v.addWidget(disp)
 
-        self.spin_nstart = QSpinBox()
-        self.spin_nstart.setRange(0, 100000)
-        self.spin_nstart.setValue(GLOBAL_SETTINGS["analysis"].get("file_start", 0))
-        p.addWidget(QLabel("Start file index:"), row, 0)
-        p.addWidget(self.spin_nstart, row, 1)
-        row += 1
-
-        self.spin_nstop = QSpinBox()
-        self.spin_nstop.setRange(1, 100000)
-        default_stop = GLOBAL_SETTINGS["analysis"].get("file_stop", 2900)
-        self.spin_nstop.setValue(min(default_stop, self.data["analog"].shape[0]))
-        p.addWidget(QLabel("Stop file index:"), row, 0)
-        p.addWidget(self.spin_nstop, row, 1)
-        row += 1
-
-        self.model_combo = QComboBox()
-        self.model_combo.addItems(["one_exp_decay", "one_exp", "two_exp"])
-        self.model_combo.setCurrentText(GLOBAL_SETTINGS["analysis"].get("model", "one_exp_decay"))
-        p.addWidget(QLabel("Model:"), row, 0)
-        p.addWidget(self.model_combo, row, 1)
-        row += 1
-
-        # Bin to 1ns checkbox
-        self.chk_bin_to_ns = QCheckBox("Bin to 1 ns")
-        self.chk_bin_to_ns.setChecked(GLOBAL_SETTINGS["analysis"].get("bin_to_ns", False))
-
-        params.setLayout(p)
-        v.addWidget(params)
-
-        # ==================== Edge Detection Parameters ====================
-        # ==================== Edge Detection Parameters ====================
-        edge_params = QGroupBox("Edge Detection")
-        edge_layout = QGridLayout()
-        edge_row = 0
-
-        edge_cfg = GLOBAL_SETTINGS["analysis"]["edge_detection"]
-
-        self.spin_edge_tof_min = QDoubleSpinBox()
-        self.spin_edge_tof_min.setRange(0, 10000)
-        self.spin_edge_tof_min.setDecimals(0)
-        self.spin_edge_tof_min.setValue(edge_cfg.get("tof_min_ns", 360.0))
-        edge_layout.addWidget(QLabel("TOF Min (ns):"), edge_row, 0)
-        edge_layout.addWidget(self.spin_edge_tof_min, edge_row, 1)
-        edge_row += 1
-
-        self.spin_edge_tof_max = QDoubleSpinBox()
-        self.spin_edge_tof_max.setRange(0, 10000)
-        self.spin_edge_tof_max.setDecimals(0)
-        self.spin_edge_tof_max.setValue(edge_cfg.get("tof_max_ns", 395.0))
-        edge_layout.addWidget(QLabel("TOF Max (ns):"), edge_row, 0)
-        edge_layout.addWidget(self.spin_edge_tof_max, edge_row, 1)
-        edge_row += 1
-
-        self.spin_edge_level = QSpinBox()
-        self.spin_edge_level.setRange(0, 100)
-        self.spin_edge_level.setValue(edge_cfg.get("level", 35))
-        edge_layout.addWidget(QLabel("Level:"), edge_row, 0)
-        edge_layout.addWidget(self.spin_edge_level, edge_row, 1)
-        edge_row += 1
-
-        edge_params.setLayout(edge_layout)
-        v.addWidget(edge_params)
-        # ==================== FFT Parameters ====================
-        # ==================== FFT Parameters ====================
-        fft_params = QGroupBox("FFT Parameters")
-        fft_layout = QGridLayout()
-        fft_row = 0
-
-        fft_cfg = GLOBAL_SETTINGS["analysis"]["fft"]
-
-        self.spin_fft_file_start = QSpinBox()
-        self.spin_fft_file_start.setRange(0, 100000)
-        self.spin_fft_file_start.setValue(fft_cfg.get("file_start", 0))
-        fft_layout.addWidget(QLabel("File Index Start:"), fft_row, 0)
-        fft_layout.addWidget(self.spin_fft_file_start, fft_row, 1)
-        fft_row += 1
-
-        self.spin_fft_file_end = QSpinBox()
-        self.spin_fft_file_end.setRange(1, 100000)
-        self.spin_fft_file_end.setValue(fft_cfg.get("file_end", 100000))
-        fft_layout.addWidget(QLabel("File Index End:"), fft_row, 0)
-        fft_layout.addWidget(self.spin_fft_file_end, fft_row, 1)
-        fft_row += 1
-
-        self.spin_fft_tof_min = QDoubleSpinBox()
-        self.spin_fft_tof_min.setRange(0, 10000)
-        self.spin_fft_tof_min.setDecimals(0)
-        self.spin_fft_tof_min.setValue(fft_cfg.get("tof_min_ns", 100.0))
-        fft_layout.addWidget(QLabel("TOF Min (ns):"), fft_row, 0)
-        fft_layout.addWidget(self.spin_fft_tof_min, fft_row, 1)
-        fft_row += 1
-
-        self.spin_fft_tof_max = QDoubleSpinBox()
-        self.spin_fft_tof_max.setRange(0, 10000)
-        self.spin_fft_tof_max.setDecimals(0)
-        self.spin_fft_tof_max.setValue(fft_cfg.get("tof_max_ns", 5600.0))
-        fft_layout.addWidget(QLabel("TOF Max (ns):"), fft_row, 0)
-        fft_layout.addWidget(self.spin_fft_tof_max, fft_row, 1)
-        fft_row += 1
-
-        fft_params.setLayout(fft_layout)
-        v.addWidget(fft_params)
-
-        # ==================== Fit Parameters ====================
-        # ==================== Fit Parameters ====================
-        fit_params = QGroupBox("Fit Parameters")
-        fit_layout = QGridLayout()
-        fit_row = 0
-
-        fit_cfg = GLOBAL_SETTINGS["analysis"]["fitting"]
-
-        self.spin_fit_tof_min = QDoubleSpinBox()
-        self.spin_fit_tof_min.setRange(0, 10000)
-        self.spin_fit_tof_min.setDecimals(0)
-        self.spin_fit_tof_min.setValue(fit_cfg.get("tof_min_ns", 370.0))
-        fit_layout.addWidget(QLabel("TOF Min (ns):"), fit_row, 0)
-        fit_layout.addWidget(self.spin_fit_tof_min, fit_row, 1)
-        fit_row += 1
-
-        self.spin_fit_tof_max = QDoubleSpinBox()
-        self.spin_fit_tof_max.setRange(0, 10000)
-        self.spin_fit_tof_max.setDecimals(0)
-        self.spin_fit_tof_max.setValue(fit_cfg.get("tof_max_ns", 400.0))
-        fit_layout.addWidget(QLabel("TOF Max (ns):"), fit_row, 0)
-        fit_layout.addWidget(self.spin_fit_tof_max, fit_row, 1)
-        fit_row += 1
-
-        fit_params.setLayout(fit_layout)
-        v.addWidget(fit_params)
-        # ==================== Show Plots ====================
+        # ---- plot visibility
         plots = QGroupBox("Show plots")
-        pl = QVBoxLayout()
+        pl = QGridLayout()
         self.chk_plots = {}
-        for nm in self.ALL_PLOTS:
+        for i, nm in enumerate(self.ALL_PLOTS):
             cb = QCheckBox(nm)
             cb.setChecked(True)
             cb.stateChanged.connect(self._on_plot_visibility_changed)
             self.chk_plots[nm] = cb
-            pl.addWidget(cb)
+            pl.addWidget(cb, i // 2, i % 2)
         plots.setLayout(pl)
         v.addWidget(plots)
-
-        # ==================== Action Buttons ====================
-        self.btn_run = QPushButton("Run Analysis")
-        self.btn_run.clicked.connect(self.run_analysis)
-        v.addWidget(self.btn_run)
-
-        self.btn_refit = QPushButton("Refit Only")
-        self.btn_refit.clicked.connect(self.refit_only)
-        self.btn_refit.setEnabled(False)  # Enabled after first analysis
-        v.addWidget(self.btn_refit)
-
-        self.btn_export_csv = QPushButton("Export Fit to CSV")
-        self.btn_export_csv.clicked.connect(self._export_fit_to_csv)
-        self.btn_export_csv.setEnabled(False)  # Enabled after successful fit
-        v.addWidget(self.btn_export_csv)
 
         self.status = QLabel("Ready")
         self.status.setWordWrap(True)
         v.addWidget(self.status)
-
         v.addStretch()
         return v
-    
+
+    def _save_display(self):
+        an = GLOBAL_SETTINGS["analysis"]
+        an["baseline_first_delay"] = self.chk_baseline.isChecked()
+        an["map_tof_min_ns"] = self.spin_map_tof_min.value()
+        an["map_tof_max_ns"] = self.spin_map_tof_max.value()
+        save_settings(GLOBAL_SETTINGS)
+
     def _create_customize_panel(self):
-        """Create the right-side plot customization panel"""
         v = QVBoxLayout()
-        
         customize = QGroupBox("Customize Selected Plot")
         cust_layout = QVBoxLayout()
-        
-        # Dropdown to select plot
+
         self.plot_select_combo = QComboBox()
         self.plot_select_combo.addItems(self.ALL_PLOTS)
         self.plot_select_combo.currentTextChanged.connect(self._on_plot_selected_for_custom)
         cust_layout.addWidget(QLabel("Select Plot:"))
         cust_layout.addWidget(self.plot_select_combo)
-        
-        # Colormap selector (for image plots only)
+
         self.cmap_combo_analysis = QComboBox()
-        cmap_list = GLOBAL_SETTINGS["ui"]["colormaps"]
-        self.cmap_combo_analysis.addItems(cmap_list)
+        self.cmap_combo_analysis.addItems(GLOBAL_SETTINGS["ui"]["colormaps"])
         self.cmap_combo_analysis.currentTextChanged.connect(self._on_analysis_cmap_changed)
         cust_layout.addWidget(QLabel("Colormap:"))
         cust_layout.addWidget(self.cmap_combo_analysis)
-        
-        # Limits controls
+
         limits_grid = QGridLayout()
-        
-        self.spin_plot_xmin = QDoubleSpinBox()
-        self.spin_plot_xmin.setDecimals(0)
-        self.spin_plot_xmin.setRange(-1e12, 1e12)
-        self.spin_plot_xmin.valueChanged.connect(self._on_plot_limit_changed)
-        
-        self.spin_plot_xmax = QDoubleSpinBox()
-        self.spin_plot_xmax.setDecimals(0)
-        self.spin_plot_xmax.setRange(-1e12, 1e12)
-        self.spin_plot_xmax.valueChanged.connect(self._on_plot_limit_changed)
-        
-        self.spin_plot_ymin = QDoubleSpinBox()
-        self.spin_plot_ymin.setDecimals(0)
-        self.spin_plot_ymin.setRange(-1e12, 1e12)
-        self.spin_plot_ymin.valueChanged.connect(self._on_plot_limit_changed)
-        
-        self.spin_plot_ymax = QDoubleSpinBox()
-        self.spin_plot_ymax.setDecimals(0)
-        self.spin_plot_ymax.setRange(-1e12, 1e12)
-        self.spin_plot_ymax.valueChanged.connect(self._on_plot_limit_changed)
-        
-        self.spin_plot_cmin = QDoubleSpinBox()
-        self.spin_plot_cmin.setDecimals(3)
-        self.spin_plot_cmin.setRange(-1e12, 1e12)
-        self.spin_plot_cmin.setSingleStep(0.01)
-        self.spin_plot_cmin.valueChanged.connect(self._on_plot_color_changed)
-        
-        self.spin_plot_cmax = QDoubleSpinBox()
-        self.spin_plot_cmax.setDecimals(3)
-        self.spin_plot_cmax.setRange(-1e12, 1e12)
-        self.spin_plot_cmax.setSingleStep(0.01)
-        self.spin_plot_cmax.valueChanged.connect(self._on_plot_color_changed)
-        
-        limits_grid.addWidget(QLabel("X min:"), 0, 0)
-        limits_grid.addWidget(self.spin_plot_xmin, 0, 1)
-        limits_grid.addWidget(QLabel("X max:"), 1, 0)
-        limits_grid.addWidget(self.spin_plot_xmax, 1, 1)
-        limits_grid.addWidget(QLabel("Y min:"), 2, 0)
-        limits_grid.addWidget(self.spin_plot_ymin, 2, 1)
-        limits_grid.addWidget(QLabel("Y max:"), 3, 0)
-        limits_grid.addWidget(self.spin_plot_ymax, 3, 1)
-        limits_grid.addWidget(QLabel("Color min:"), 4, 0)
-        limits_grid.addWidget(self.spin_plot_cmin, 4, 1)
-        limits_grid.addWidget(QLabel("Color max:"), 5, 0)
-        limits_grid.addWidget(self.spin_plot_cmax, 5, 1)
-        
+        self.spin_plot_xmin = self._dspin(-1e12, 1e12, 0, 3)
+        self.spin_plot_xmax = self._dspin(-1e12, 1e12, 0, 3)
+        self.spin_plot_ymin = self._dspin(-1e12, 1e12, 0, 3)
+        self.spin_plot_ymax = self._dspin(-1e12, 1e12, 0, 3)
+        self.spin_plot_cmin = self._dspin(-1e12, 1e12, 0, 3, 0.01)
+        self.spin_plot_cmax = self._dspin(-1e12, 1e12, 0, 3, 0.01)
+        for s in (self.spin_plot_xmin, self.spin_plot_xmax, self.spin_plot_ymin, self.spin_plot_ymax):
+            s.setKeyboardTracking(False)
+            s.valueChanged.connect(self._on_plot_limit_changed)
+        for s in (self.spin_plot_cmin, self.spin_plot_cmax):
+            s.setKeyboardTracking(False)
+            s.valueChanged.connect(self._on_plot_color_changed)
+        for row, (lab, s) in enumerate([("X min:", self.spin_plot_xmin), ("X max:", self.spin_plot_xmax),
+                                        ("Y min:", self.spin_plot_ymin), ("Y max:", self.spin_plot_ymax),
+                                        ("Color min:", self.spin_plot_cmin), ("Color max:", self.spin_plot_cmax)]):
+            limits_grid.addWidget(QLabel(lab), row, 0)
+            limits_grid.addWidget(s, row, 1)
         cust_layout.addLayout(limits_grid)
-        
-        # Reset button
+
         self.btn_reset_plot = QPushButton("Reset to Auto")
         self.btn_reset_plot.clicked.connect(self._reset_plot_limits)
         cust_layout.addWidget(self.btn_reset_plot)
-        
+
         customize.setLayout(cust_layout)
         v.addWidget(customize)
         v.addStretch()
-        
         return v
+
+    # ------------------------------------------------------ customize panel
+    def _limit_spins(self):
+        return [self.spin_plot_xmin, self.spin_plot_xmax, self.spin_plot_ymin, self.spin_plot_ymax,
+                self.spin_plot_cmin, self.spin_plot_cmax]
 
     def _on_plot_visibility_changed(self, state):
         if self._last_analysis is not None:
-            self._create_or_update_artists(self._last_analysis)
-    
+            self._redraw()
+
     def _on_plot_selected_for_custom(self, plot_name):
-        """Update controls when user selects a plot to customize"""
-        if not self._last_analysis or not plot_name: 
-            return
-        
-        # Update spinbox values based on current plot settings
-        cfg = GLOBAL_SETTINGS["plots"].get(plot_name, {})
+        """Load the selected plot's current limits and colours into the panel."""
         art = self._plot_artists.get(plot_name)
-        
-        if not art:
+        if not self._last_analysis or not art:
             return
-        
         ax = art["ax"]
-        
-        # Block signals while updating
-        for spin in [self.spin_plot_xmin, self.spin_plot_xmax, 
-                     self.spin_plot_ymin, self.spin_plot_ymax,
-                     self.spin_plot_cmin, self.spin_plot_cmax]:
-            spin.blockSignals(True)
-        
-        # Set axis limits
-        xlim = ax.get_xlim()
-        ylim = ax.get_ylim()
-        
-        self.spin_plot_xmin.setValue(xlim[0])
-        self.spin_plot_xmax.setValue(xlim[1])
-        self.spin_plot_ymin.setValue(ylim[0])
-        self.spin_plot_ymax.setValue(ylim[1])
-        
-        # Set color limits and colormap for image plots
-        if plot_name in self.IMAGE_PLOTS:
-            self.cmap_combo_analysis.setEnabled(True)
-            self.spin_plot_cmin.setEnabled(True)
-            self.spin_plot_cmax.setEnabled(True)
-            
-            cmap_val = cfg.get("cmap", "viridis")
-            self.cmap_combo_analysis.setCurrentText(cmap_val)
-            
-            vmin = cfg.get("vmin", 0.0)
-            vmax = cfg.get("vmax", 0.4)
-            self.spin_plot_cmin.setValue(vmin)
-            self.spin_plot_cmax.setValue(vmax)
-        else:
-            self.cmap_combo_analysis.setEnabled(False)
-            self.spin_plot_cmin.setEnabled(False)
-            self.spin_plot_cmax.setEnabled(False)
-        
-        # Unblock signals
-        for spin in [self.spin_plot_xmin, self.spin_plot_xmax, 
-                     self.spin_plot_ymin, self.spin_plot_ymax,
-                     self.spin_plot_cmin, self.spin_plot_cmax]:
-            spin.blockSignals(False)
-    
+        for s in self._limit_spins():
+            s.blockSignals(True)
+        self.cmap_combo_analysis.blockSignals(True)
+        try:
+            xlim, ylim = ax.get_xlim(), ax.get_ylim()
+            self.spin_plot_xmin.setValue(xlim[0]); self.spin_plot_xmax.setValue(xlim[1])
+            self.spin_plot_ymin.setValue(ylim[0]); self.spin_plot_ymax.setValue(ylim[1])
+            is_image = plot_name in self.IMAGE_PLOTS and "im" in art
+            for w in (self.cmap_combo_analysis, self.spin_plot_cmin, self.spin_plot_cmax):
+                w.setEnabled(is_image)
+            if is_image:
+                cfg = GLOBAL_SETTINGS["plots"].get(plot_name, {})
+                self.cmap_combo_analysis.setCurrentText(cfg.get("cmap", "viridis"))
+                self.spin_plot_cmin.setValue(_safe_float(cfg.get("vmin", 0.0)))
+                self.spin_plot_cmax.setValue(_safe_float(cfg.get("vmax", 0.4)))
+        finally:
+            for s in self._limit_spins():
+                s.blockSignals(False)
+            self.cmap_combo_analysis.blockSignals(False)
+
     def _on_analysis_cmap_changed(self):
-        """Handle colormap change for selected plot"""
         plot_name = self.plot_select_combo.currentText()
-        if not plot_name or plot_name not in self.IMAGE_PLOTS:
+        if plot_name not in self.IMAGE_PLOTS:
             return
-        
-        new_cmap = self.cmap_combo_analysis.currentText()
-        GLOBAL_SETTINGS["plots"].setdefault(plot_name, {})["cmap"] = new_cmap
+        GLOBAL_SETTINGS["plots"].setdefault(plot_name, {})["cmap"] = self.cmap_combo_analysis.currentText()
         save_settings(GLOBAL_SETTINGS)
-        
-        if self._last_analysis:
-            self._update_single_plot(plot_name)
-    
+        self._update_single_plot(plot_name)
+
     def _on_plot_limit_changed(self):
-        """Handle axis limit changes for selected plot"""
         plot_name = self.plot_select_combo.currentText()
-        if not plot_name or not self._last_analysis:
-            return
-        
         art = self._plot_artists.get(plot_name)
-        if not art:
+        if not self._last_analysis or not art:
             return
-        
         ax = art["ax"]
-        
-        xmin = self.spin_plot_xmin.value()
-        xmax = self.spin_plot_xmax.value()
-        ymin = self.spin_plot_ymin.value()
-        ymax = self.spin_plot_ymax.value()
-        
-        ax.set_xlim(xmin, xmax)
-        ax.set_ylim(ymin, ymax)
+        xmin, xmax = self.spin_plot_xmin.value(), self.spin_plot_xmax.value()
+        ymin, ymax = self.spin_plot_ymin.value(), self.spin_plot_ymax.value()
+        if xmin != xmax:
+            ax.set_xlim(xmin, xmax)
+        if ymin != ymax and not (ax.get_yscale() == "log" and min(ymin, ymax) <= 0):
+            ax.set_ylim(ymin, ymax)
         self.canvas.draw_idle()
-    
+
     def _on_plot_color_changed(self):
-        """Handle color limit changes for selected image plot"""
         plot_name = self.plot_select_combo.currentText()
-        if not plot_name or plot_name not in self.IMAGE_PLOTS:
+        if plot_name not in self.IMAGE_PLOTS:
             return
-        
-        vmin = self.spin_plot_cmin.value()
-        vmax = self.spin_plot_cmax.value()
-        
-        GLOBAL_SETTINGS["plots"].setdefault(plot_name, {})["vmin"] = vmin
-        GLOBAL_SETTINGS["plots"].setdefault(plot_name, {})["vmax"] = vmax
+        cfg = GLOBAL_SETTINGS["plots"].setdefault(plot_name, {})
+        cfg["vmin"] = self.spin_plot_cmin.value()
+        cfg["vmax"] = self.spin_plot_cmax.value()
         save_settings(GLOBAL_SETTINGS)
-        
-        if self._last_analysis:
-            self._update_single_plot(plot_name)
-    
+        self._update_single_plot(plot_name)
+
     def _reset_plot_limits(self):
-        """Reset selected plot to automatic limits"""
         plot_name = self.plot_select_combo.currentText()
-        if not plot_name or not self._last_analysis:
-            return
-        
         art = self._plot_artists.get(plot_name)
-        if not art:
+        if not self._last_analysis or not art:
             return
-        
         ax = art["ax"]
         ax.relim()
         ax.autoscale_view()
-        
-        # Update spinboxes
-        xlim = ax.get_xlim()
-        ylim = ax.get_ylim()
-        
-        self.spin_plot_xmin.blockSignals(True)
-        self.spin_plot_xmax.blockSignals(True)
-        self.spin_plot_ymin.blockSignals(True)
-        self.spin_plot_ymax.blockSignals(True)
-        
-        self.spin_plot_xmin.setValue(xlim[0])
-        self.spin_plot_xmax.setValue(xlim[1])
-        self.spin_plot_ymin.setValue(ylim[0])
-        self.spin_plot_ymax.setValue(ylim[1])
-        
-        self.spin_plot_xmin.blockSignals(False)
-        self.spin_plot_xmax.blockSignals(False)
-        self.spin_plot_ymin.blockSignals(False)
-        self.spin_plot_ymax.blockSignals(False)
-        
-        self.canvas.draw_idle()
-    
-    def _update_single_plot(self, plot_name):
-        """Refresh a single plot with updated settings"""
-        if not self._last_analysis or not self._artists_initialized:
-            return
-        
-        art = self._plot_artists.get(plot_name)
-        if not art or not self.chk_plots[plot_name].isChecked():
-            return
-        
-        # Re-run the plot update for this specific plot
-        result = self._last_analysis
-        fCNT, rfCNT = result["fCNT"], result["rfCNT"]
-        S, p, t_fs, fft = result["S"], result["p"], result["t_fs"], result["fft"]
-        model_name = result.get("model_name", "two_exp")
-        
-        # Calculate residuals based on the actual model
-        residuals = np.zeros_like(t_fs)
-        if p is not None and len(p) > 0:
-            if model_name == "one_exp_decay":
-                fit_curve = self.one_exp_decay(t_fs, *p)
-            elif model_name == "one_exp":
-                fit_curve = self.one_exp(t_fs, *p)
-            else:  # two_exp
-                fit_curve = self.two_exp(t_fs, *p)
-            residuals = S - fit_curve
-        
-        plot_data = {
-            "Raw Avg": {"arr": -self.data["analog"], "xaxis": self.TOF},
-            "Folded": {"arr": fCNT, "xaxis": self.TOF},
-            "SC Corrected":  {"arr": rfCNT, "xaxis":  self.TOF},
-            "SC Corr BE": {"arr": rfCNT, "xaxis": self.TOF},
-            "FFT": {"x": fft["freq_bins"] if fft else np.array([]), "y": fft["power"] if fft else np.array([])},
-            "Dynamics Log":  {"x": t_fs, "y": S},
-            "Dynamics Lin": {"x": t_fs, "y": S},
-            "Residuals": {"x": t_fs, "y": residuals},
-        }
-        
-        ax = art["ax"]
-        
-        if plot_name in self.IMAGE_PLOTS:
-            im = art["im"]
-            arr = plot_data[plot_name]["arr"]
-            xaxis = plot_data[plot_name]["xaxis"]
-            if plot_name == "SC Corr BE":
-                display_arr = np.flipud(arr.T)
-            else:
-                display_arr = arr
-            denom = float(np.abs(np.max(display_arr))) if display_arr.size else 1.0
-            if denom == 0:
-                denom = 1.0
-            im.set_data(display_arr / denom)
-            
-            cfg = GLOBAL_SETTINGS["plots"].get(plot_name, {})
-            im.set_cmap(cfg.get("cmap", "viridis"))
-            im.set_clim(cfg.get("vmin", 0.0), cfg.get("vmax", 0.4))
-        
+        self._on_plot_selected_for_custom(plot_name)
         self.canvas.draw_idle()
 
-    def _create_expert_dock(self):
-        """Create expert dock - placeholder for now"""
-        pass
+    def _update_single_plot(self, plot_name):
+        """Apply the saved colormap and colour limits to an image plot (data unchanged)."""
+        art = self._plot_artists.get(plot_name)
+        if not art or "im" not in art:
+            return
+        cfg = GLOBAL_SETTINGS["plots"].get(plot_name, {})
+        im = art["im"]
+        im.set_cmap(cfg.get("cmap", "viridis"))
+        im.set_clim(_safe_float(cfg.get("vmin", 0.0)), _safe_float(cfg.get("vmax", 0.4)))
+        self.canvas.draw_idle()
+
+    # -------------------------------------------------------------- running
+    def _defaults(self):
+        an = GLOBAL_SETTINGS["analysis"]
+        n_files = int(self.data["analog"].shape[0])
+        return {
+            "l0_mm": _safe_float(GLOBAL_SETTINGS["fit"].get("t0_fixed_mm", 142.378)),
+            "n_start": int(an.get("file_start", 0)),
+            "n_stop": min(int(an.get("file_stop", n_files)), n_files),
+            "scans": str(an.get("scans", "all")),
+            "directions": an.get("directions", "both") if an.get("directions") in DIRECTIONS else "both",
+            "model": an.get("model", "two_exp") if an.get("model") in FIT_MODELS else "two_exp",
+            "sc_correction": bool(an.get("sc_correction", True)),
+            "edge_tof_min": _safe_float(an["edge_detection"].get("tof_min_ns", 360.0)),
+            "edge_tof_max": _safe_float(an["edge_detection"].get("tof_max_ns", 395.0)),
+            "edge_level": _safe_float(an["edge_detection"].get("level", 35.0)),
+            "fit_tof_min": _safe_float(an["fitting"].get("tof_min_ns", 370.0)),
+            "fit_tof_max": _safe_float(an["fitting"].get("tof_max_ns", 400.0)),
+            "fft": bool(an["fft"].get("enabled", True)),
+            "fft_channel": an["fft"].get("channel", "AVG"),
+            "fft_file_start": int(an["fft"].get("file_start", 0)),
+            "fft_file_end": int(an["fft"].get("file_end", n_files)),
+            "fft_tof_min": _safe_float(an["fft"].get("tof_min_ns", 100.0)),
+            "fft_tof_max": _safe_float(an["fft"].get("tof_max_ns", 500.0)),
+        }
+
+    def _save_params(self, p):
+        an = GLOBAL_SETTINGS["analysis"]
+        GLOBAL_SETTINGS["fit"]["t0_fixed_mm"] = p["l0_mm"]
+        an["file_start"] = p["n_start"]
+        an["file_stop"] = p["n_stop"]
+        an["scans"] = p["scans"]
+        an["directions"] = p.get("directions", "both")
+        an["model"] = p["model"]
+        an["sc_correction"] = p["sc_correction"]
+        an["edge_detection"].update(tof_min_ns=p["edge_tof_min"], tof_max_ns=p["edge_tof_max"], level=p["edge_level"])
+        an["fitting"].update(tof_min_ns=p["fit_tof_min"], tof_max_ns=p["fit_tof_max"])
+        an["fft"].update(enabled=p["fft"], channel=p["fft_channel"], file_start=p["fft_file_start"],
+                         file_end=p["fft_file_end"], tof_min_ns=p["fft_tof_min"], tof_max_ns=p["fft_tof_max"])
+        save_settings(GLOBAL_SETTINGS)
 
     def run_analysis(self):
+        """Ask for the settings in the wizard, then run."""
+        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+            return
+        wiz = AnalysisWizard(self, self.folder, self.data, self._defaults())
+        if wiz.exec_() != QDialog.Accepted:
+            return
+        self.start_analysis(wiz.params())
+
+    def start_analysis(self, params):
+        """Run with the given settings (keys as returned by AnalysisWizard.params)."""
         if self._analysis_worker is not None and self._analysis_worker.isRunning():
             logger.warning("Analysis already running")
             return
-
+        p = dict(self._defaults(), **params)
+        self._save_params(p)
+        mw = self.main_window
+        if mw is not None and getattr(mw, "_baseline_params", None):
+            p["baseline_note"] = "the data are baseline-subtracted (main window)"
         self.status.setText("Running analysis...")
         self.btn_run.setEnabled(False)
         self.btn_refit.setEnabled(False)
-
-        # Get BIN_TO_NS_FLAG from checkbox
-        bin_to_ns = self.chk_bin_to_ns.isChecked()
-        
-        params = {
-            "n_start": self.spin_nstart.value(),
-            "n_stop": self.spin_nstop.value(),
-            "model": self.model_combo.currentText(),
-            "fft": True,
-            "edge_tof_min": self.spin_edge_tof_min.value(),
-            "edge_tof_max": self.spin_edge_tof_max.value(),
-            "edge_level": self.spin_edge_level.value(),
-            "bin_to_ns": bin_to_ns,
-            "fft_file_start": self.spin_fft_file_start.value(),
-            "fft_file_end": self.spin_fft_file_end.value(),
-            "fft_tof_min": self.spin_fft_tof_min.value(),
-            "fft_tof_max": self.spin_fft_tof_max.value(),
-            "fit_tof_min": self.spin_fit_tof_min.value(),
-            "fit_tof_max": self.spin_fit_tof_max.value(),
-        }
-
-        # Update ALL settings
-        GLOBAL_SETTINGS["fit"]["t0_fixed_mm"] = self.spin_l0.value()
-        GLOBAL_SETTINGS["analysis"]["file_start"] = self.spin_nstart.value()
-        GLOBAL_SETTINGS["analysis"]["file_stop"] = self.spin_nstop.value()
-        GLOBAL_SETTINGS["analysis"]["model"] = self.model_combo.currentText()
-        GLOBAL_SETTINGS["analysis"]["bin_to_ns"] = bin_to_ns
-        GLOBAL_SETTINGS["analysis"]["edge_detection"]["tof_min_ns"] = self.spin_edge_tof_min.value()
-        GLOBAL_SETTINGS["analysis"]["edge_detection"]["tof_max_ns"] = self.spin_edge_tof_max.value()
-        GLOBAL_SETTINGS["analysis"]["edge_detection"]["level"] = self.spin_edge_level.value()
-        GLOBAL_SETTINGS["analysis"]["fft"]["file_start"] = self.spin_fft_file_start.value()
-        GLOBAL_SETTINGS["analysis"]["fft"]["file_end"] = self.spin_fft_file_end.value()
-        GLOBAL_SETTINGS["analysis"]["fft"]["tof_min_ns"] = self.spin_fft_tof_min.value()
-        GLOBAL_SETTINGS["analysis"]["fft"]["tof_max_ns"] = self.spin_fft_tof_max.value()
-        GLOBAL_SETTINGS["analysis"]["fitting"]["tof_min_ns"] = self.spin_fit_tof_min.value()
-        GLOBAL_SETTINGS["analysis"]["fitting"]["tof_max_ns"] = self.spin_fit_tof_max.value()
-        save_settings(GLOBAL_SETTINGS)
-
-        self._analysis_worker = AnalysisWorker(self.folder, self.data, params)
-        self._analysis_worker.progress.connect(lambda p: self.status.setText(f"Analysis: {p}%"))
+        self._analysis_worker = AnalysisWorker(self.folder, self.data, p)
+        self._analysis_worker.progress.connect(lambda v: self.status.setText(f"Analysis: {v}%"))
         self._analysis_worker.finished.connect(self._on_analysis_finished)
         self._analysis_worker.start()
-    
-    def refit_only(self):
-        """Re-run fitting only without recalculating everything"""
-        if not self._last_analysis:
-            logger.warning("No previous analysis to refit")
-            return
-        
-        logger.info("=== REFIT ONLY ===")
-        self.status.setText("Refitting...")
-        self.btn_refit.setEnabled(False)
-        
-        try:
-            result = self._last_analysis
-            rfCNT = result["rfCNT"]
-            t_fs = result["t_fs"]
-            model_name = self.model_combo.currentText()
-            
-            # Get POINTS_PER_NS from checkbox state
-            if self.chk_bin_to_ns.isChecked():
-                POINTS_PER_NS = 1
+
+    def _status_text(self, result):
+        parts = []
+        if result["scan_ids"]:
+            parts.append(f"Folded scans {_compact_ids(result['scan_ids'])} ({result['directions']}, "
+                         f"{result['n_sweeps']} sweeps) onto {result['Npts']} delays.")
+        if result["sc_applied"]:
+            if result["sc_ok"]:
+                a, b, c = result["sc_params"]
+                parts.append(f"Space charge: a={a:.2f}, b={b:.0f} fs, c={c:.1f} samples.")
             else:
-                DATA_POINTS_PER_NS = 1.0 / 0.8
-                POINTS_PER_NS = DATA_POINTS_PER_NS
-            
-            # Calculate TOF indices from ns values
-            tof_min_ns = self.spin_fit_tof_min.value()
-            tof_max_ns = self.spin_fit_tof_max.value()
-            si1 = int(tof_min_ns * POINTS_PER_NS)
-            si2 = int(tof_max_ns * POINTS_PER_NS)
-            
-            # Clamp to valid range
-            si1 = max(0, min(si1, rfCNT.shape[1] - 1))
-            si2 = max(si1 + 1, min(si2, rfCNT.shape[1]))
-            
-            # Sum over TOF range
-            S = np.sum(rfCNT[:, si1:si2], axis=1)
-            
-            logger.info(f"Fitting TOF range: {tof_min_ns} ns to {tof_max_ns} ns")
-            logger.info(f"TOF indices: {si1} to {si2}")
-            logger.info(f"Sum signal over {si2-si1} TOF points")
-            
-            # Initial guesses and bounds based on model
-            if model_name == "one_exp":
-                p0 = [0, 30, 3000, 30, 10, 10]
-                fitfunc = self.one_exp
-                lower_bounds = [-1000, 1, 1, 0, 0, -np.inf]
-                upper_bounds = [1000, 1000, 100000, np.inf, np.inf, np.inf]
-            else:  # two_exp
-                p0 = [0, 30, 1000, 30000, 100, 10, 0, 100]
-                fitfunc = self.two_exp
-                lower_bounds = [-1000, 1, 1, 1, 0, 0, 0, -np.inf]
-                upper_bounds = [1000, 1000, 100000, 100000, np.inf, np.inf, np.inf, np.inf]
-            
-            # Perform fit with bounds
-            p_full, pcov = curve_fit(
-                fitfunc, 
-                t_fs, 
-                S, 
-                p0, 
-                bounds=(lower_bounds, upper_bounds),
-                maxfev=10000
-            )
-            perr = np.sqrt(np.diag(pcov))
-            
-            logger.info(f"Fit successful with model: {model_name}")
-            
-            # Log parameters with correct indexing
-            if model_name == "one_exp":
-                logger.info(f"  t0  = {p_full[0]:.6f} ± {perr[0]:.6f}")
-                logger.info(f"  sig = {p_full[1]:.6f} ± {perr[1]:.6f}")
-                logger.info(f"  t1  = {p_full[2]:.6f} ± {perr[2]:.6f}")
-                logger.info(f"  A1  = {p_full[3]:.6f} ± {perr[3]:.6f}")
-                logger.info(f"  A3  = {p_full[4]:.6f} ± {perr[4]:.6f}")
-                logger.info(f"  B   = {p_full[5]:.6f} ± {perr[5]:.6f}")
-            else:  # two_exp
-                logger.info(f"  t0  = {p_full[0]:.6f} ± {perr[0]:.6f}")
-                logger.info(f"  sig = {p_full[1]:.6f} ± {perr[1]:.6f}")
-                logger.info(f"  t1  = {p_full[2]:.6f} ± {perr[2]:.6f}")
-                logger.info(f"  t2  = {p_full[3]:.6f} ± {perr[3]:.6f}")
-                logger.info(f"  A1  = {p_full[4]:.6f} ± {perr[4]:.6f}")
-                logger.info(f"  A2  = {p_full[5]:.6f} ± {perr[5]:.6f}")
-                logger.info(f"  A3  = {p_full[6]:.6f} ± {perr[6]:.6f}")
-                logger.info(f"  B   = {p_full[7]:.6f} ± {perr[7]:.6f}")
-            
-            # Update result with new fit
-            result["S"] = S
-            result["p"] = p_full
-            result["pcov"] = pcov
-            result["perr"] = perr
-            result["fit_success"] = True
-            result["model_name"] = model_name
-            
-            # Only update dynamics plots
-            self._update_dynamics_plots(result)
-            
-            self.status.setText("Refit complete")
-            
-        except Exception as e:
-            logger.exception(f"Refit failed: {e}")
-            self.status.setText(f"Refit error: {str(e)}")
-        finally:
-            self.btn_refit.setEnabled(True)
+                parts.append("Space charge: edge fit failed, not corrected.")
+        else:
+            parts.append("Space charge: off.")
+        parts.append(f"Fit {result['model_name']}: " + ("converged." if result["fit_success"] else "FAILED."))
+        parts += result.get("notes", [])
+        return " ".join(parts)
 
-    def _update_dynamics_plots(self, result):
-        """Update only the dynamics-related plots"""
-        S = result["S"]
-        p = result["p"]
-        t_fs = result["t_fs"]
-        model_name = result.get("model_name", "two_exp")
-        
-        # Get fit function
-        if model_name == "one_exp":
-            fitfunc = self.one_exp
-        else:  # two_exp
-            fitfunc = self.two_exp
-        
-        fit_curve = fitfunc(t_fs, *p)
-        residuals = S - fit_curve
-        
-        # Update Dynamics Log
-        if "Dynamics Log" in self._plot_artists and self.chk_plots["Dynamics Log"].isChecked():
-            ax = self._plot_artists["Dynamics Log"]["ax"]
-            ax.clear()
-            ax.semilogy(t_fs, S, 'ko', ms=3, label='Data')
-            ax.semilogy(t_fs, fit_curve, 'r-', lw=1, label='Fit')
-            ax.set_title("Dynamics (Log)")
-            ax.set_xlabel("Delay (fs)")
-            ax.set_ylabel("Intensity")
-            ax.legend()
-            ax.grid(True, alpha=0.3)
-        
-        # Update Dynamics Lin
-        if "Dynamics Lin" in self._plot_artists and self.chk_plots["Dynamics Lin"].isChecked():
-            ax = self._plot_artists["Dynamics Lin"]["ax"]
-            ax.clear()
-            ax.plot(t_fs, S, 'ko', ms=3, label='Data')
-            ax.plot(t_fs, fit_curve, 'r-', lw=1, label='Fit')
-            ax.set_title("Dynamics (Linear)")
-            ax.set_xlabel("Delay (fs)")
-            ax.set_ylabel("Intensity")
-            ax.legend()
-            ax.grid(True, alpha=0.3)
-        
-        # Update Residuals
-        if "Residuals" in self._plot_artists and self.chk_plots["Residuals"].isChecked():
-            ax = self._plot_artists["Residuals"]["ax"]
-            ax.clear()
-            ax.plot(t_fs, residuals, 'ko', ms=2)
-            ax.axhline(0, color='r', linestyle='--', lw=1)
-            ax.set_title("Residuals")
-            ax.set_xlabel("Delay (fs)")
-            ax.set_ylabel("Data - Fit")
-            ax.grid(True, alpha=0.3)
-        
-        self.canvas.draw_idle()
+    def _update_summary(self, result):
+        p = result["params"]
+        rows = [f"<b>Files</b> {p['n_start']}–{p['n_stop'] - 1}, scans {_compact_ids(result['scan_ids']) or '–'} "
+                f"({result.get('directions', 'both')}), {result['Npts']} delays",
+                f"<b>l0</b> {p['l0_mm']:.4f} mm"]
+        if result["fit_success"] and result["t_unit"] == "fs":
+            t0 = result["p"][0]
+            l0_new = p["l0_mm"] + t0 * 1e-15 * PhysicalConstants.SPEED_OF_LIGHT / 2 * 1e3
+            rows.append(f"&nbsp;&nbsp;fitted t0 = {t0:.1f} fs → l0 for t0 = 0: {l0_new:.4f} mm")
+        if p["sc_correction"]:
+            rows.append(f"<b>Space charge</b> {p['edge_tof_min']:.1f}–{p['edge_tof_max']:.1f} ns, "
+                        f"level {p['edge_level']:.4g}")
+        else:
+            rows.append("<b>Space charge</b> off")
+        s1, s2 = result["fit_window"]
+        rows.append(f"<b>Dynamics</b> {self.TOF[s1]:.1f}–{self.TOF[s2 - 1]:.1f} ns, {result['model_name']}")
+        if result["fit_success"]:
+            rows += ["&nbsp;&nbsp;" + line for line in
+                     format_fit_params(result["model_name"], result["p"], result["perr"])]
+        elif result.get("fit_message"):
+            rows.append(f"&nbsp;&nbsp;<span style='color:#a00'>fit failed: {result['fit_message']}</span>")
+        self.summary.setText("<br>".join(rows))
 
-
-
-    def _export_fit_to_csv(self):
-        """Export fit results and data to CSV file"""
-        if not self._last_analysis:
-            QMessageBox.warning(self, "No Data", "Run analysis first")
-            return
-        
-        result = self._last_analysis
-        
-        # Get default filename
-        folder_name = os.path.basename(self.folder) if self.folder else "analysis"
-        default_filename = f"{folder_name}_fit_results.csv"
-        
-        # Open file dialog
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Fit Results to CSV",
-            default_filename,
-            "CSV Files (*.csv)"
-        )
-        
-        if not filename:
-            return  # User cancelled
-        
-        try:
-            import csv
-            
-            with open(filename, 'w', newline='') as csvfile:
-                writer = csv.writer(csvfile)
-                
-                # Header
-                writer.writerow(["# TOF Analysis Fit Results"])
-                writer.writerow([f"# Folder: {self.folder}"])
-                writer.writerow([f"# Model: {result.get('model_name', 'unknown')}"])
-                writer.writerow([f"# Fit Success: {result.get('fit_success', False)}"])
-                writer.writerow([])
-                
-                # Fit parameters
-                writer.writerow(["# FIT PARAMETERS"])
-                p = result.get("p")
-                perr = result.get("perr")
-                model_name = result.get("model_name", "two_exp")
-                
-                if p is not None and perr is not None:
-                    writer.writerow(["Parameter", "Value", "Error", "Units"])
-                    
-                    if model_name == "one_exp":
-                        writer.writerow(["t0", f"{p[0]:.6f}", f"{perr[0]:.6f}", "fs"])
-                        writer.writerow(["sigma", f"{p[1]:.6f}", f"{perr[1]:.6f}", "fs"])
-                        writer.writerow(["t1", f"{p[2]:.6f}", f"{perr[2]:.6f}", "fs"])
-                        writer.writerow(["A1", f"{p[3]:.6f}", f"{perr[3]:.6f}", "a.u."])
-                        writer.writerow(["A3", f"{p[4]:.6f}", f"{perr[4]:.6f}", "a.u."])
-                        writer.writerow(["B", f"{p[5]:.6f}", f"{perr[5]:.6f}", "a.u."])
-                    else:  # two_exp
-                        writer.writerow(["t0", f"{p[0]:.6f}", f"{perr[0]:.6f}", "fs"])
-                        writer.writerow(["sigma", f"{p[1]:.6f}", f"{perr[1]:.6f}", "fs"])
-                        writer.writerow(["t1", f"{p[2]:.6f}", f"{perr[2]:.6f}", "fs"])
-                        writer.writerow(["t2", f"{p[3]:.6f}", f"{perr[3]:.6f}", "fs"])
-                        writer.writerow(["A1", f"{p[4]:.6f}", f"{perr[4]:.6f}", "a.u."])
-                        writer.writerow(["A2", f"{p[5]:.6f}", f"{perr[5]:.6f}", "a.u."])
-                        writer.writerow(["A3", f"{p[6]:.6f}", f"{perr[6]:.6f}", "a.u."])
-                        writer.writerow(["B", f"{p[7]:.6f}", f"{perr[7]:.6f}", "a.u."])
-                
-                writer.writerow([])
-                
-                # Data: delay, signal, fit curve, residuals
-                writer.writerow(["# DYNAMICS DATA"])
-                writer.writerow(["Delay_fs", "Signal", "Fit", "Residuals"])
-                
-                t_fs = result.get("t_fs")
-                S = result.get("S")
-                
-                if t_fs is not None and S is not None and p is not None:
-                    # Calculate fit curve
-                    if model_name == "one_exp_decay":
-                        fit_curve = self.one_exp_decay(t_fs, *p)
-                    elif model_name == "one_exp":
-                        fit_curve = self.one_exp(t_fs, *p)
-                    else:  # two_exp
-                        fit_curve = self.two_exp(t_fs, *p)
-                    
-                    residuals = S - fit_curve
-                    
-                    # Write data rows
-                    for i in range(len(t_fs)):
-                        writer.writerow([
-                            f"{t_fs[i]:.6f}",
-                            f"{S[i]:.6e}",
-                            f"{fit_curve[i]:.6e}",
-                            f"{residuals[i]:.6e}"
-                        ])
-            
-            self.status.setText(f"Exported to {os.path.basename(filename)}")
-            logger.info(f"Fit results exported to: {filename}")
-            QMessageBox.information(self, "Export Successful", 
-                                   f"Fit results saved to:\n{filename}")
-            
-        except Exception as e:
-            logger.exception(f"CSV export failed: {e}")
-            QMessageBox.critical(self, "Export Failed", 
-                                f"Failed to export CSV:\n{str(e)}")
-
+    def _log_fit(self, result):
+        logger.info(f"=== FIT RESULTS ({result['model_name']}, success={result['fit_success']}) ===")
+        for line in format_fit_params(result["model_name"], result["p"], result["perr"]):
+            logger.info("  " + line)
 
     def _on_analysis_finished(self, result):
         self.btn_run.setEnabled(True)
@@ -1607,656 +1924,548 @@ class AnalysisWindow(QMainWindow):
             self.status.setText(f"Error: {result['error']}")
             QMessageBox.critical(self, "Analysis Error", result["error"])
             return
-
+        result["params"] = dict(self._analysis_worker.params) if self._analysis_worker else {}
         self._last_analysis = result
-        self.btn_refit.setEnabled(True)  # Enable refit button
-        if result.get("fit_success"):
-            self.btn_export_csv.setEnabled(True)  # Enable export if fit succeeded
-        self.status.setText("Analysis complete")
-        
-        # Log fit results if available
-        if result.get("fit_success") and result.get("perr") is not None:
-            logger.info("=== FIT RESULTS ===")
-            logger.info(f"Model: {result['model_name']}")
-            p = result["p"]
-            perr = result["perr"]
-            model_name = result['model_name']
-            
-            if model_name == "one_exp_decay":
-                logger.info(f"  t0  = {p[0]:.6f} ± {perr[0]:.6f}")
-                logger.info(f"  sig = {p[1]:.6f} ± {perr[1]:.6f}")
-                logger.info(f"  t1  = {p[2]:.6f} ± {perr[2]:.6f}")
-                logger.info(f"  A1  = {p[3]:.6f} ± {perr[3]:.6f}")
-                logger.info(f"  B   = {p[4]:.6f} ± {perr[4]:.6f}")
-                
-            elif model_name == "one_exp":
-                logger.info(f"  t0  = {p[0]:.6f} ± {perr[0]:.6f}")
-                logger.info(f"  sig = {p[1]:.6f} ± {perr[1]:.6f}")
-                logger.info(f"  t1  = {p[2]:.6f} ± {perr[2]:.6f}")
-                logger.info(f"  A1  = {p[3]:.6f} ± {perr[3]:.6f}")
-                logger.info(f"  A3  = {p[4]:.6f} ± {perr[4]:.6f}")
-                logger.info(f"  B   = {p[5]:.6f} ± {perr[5]:.6f}")
-            else:  # two_exp
-                logger.info(f"  t0  = {p[0]:.6f} ± {perr[0]:.6f}")
-                logger.info(f"  sig = {p[1]:.6f} ± {perr[1]:.6f}")
-                logger.info(f"  t1  = {p[2]:.6f} ± {perr[2]:.6f}")
-                logger.info(f"  t2  = {p[3]:.6f} ± {perr[3]:.6f}")
-                logger.info(f"  A1  = {p[4]:.6f} ± {perr[4]:.6f}")
-                logger.info(f"  A2  = {p[5]:.6f} ± {perr[5]:.6f}")
-                logger.info(f"  A3  = {p[6]:.6f} ± {perr[6]:.6f}")
-                logger.info(f"  B   = {p[7]:.6f} ± {perr[7]:.6f}")
+        self.btn_refit.setEnabled(True)
+        self.btn_export_csv.setEnabled(bool(result.get("fit_success")))
+        self._log_fit(result)
+        self.status.setText(self._status_text(result))
+        self._update_summary(result)
+        self._redraw()
 
-        self._create_or_update_artists(result)
+    def refit_only(self):
+        """Ask for the dynamics window and model in a pop-up, then refit."""
+        result = self._last_analysis
+        if not result:
+            return
+        p = result["params"]
+        dlg = make_refit_dialog(self, self.TOF, result["t_fs"], result["rfCNT"],
+                                p["fit_tof_min"], p["fit_tof_max"], result["model_name"])
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        v = dlg.values()
+        self.refit(v["fit_tof_min"], v["fit_tof_max"], v["model"])
+
+    def refit(self, fit_tof_min, fit_tof_max, model_name):
+        """Re-sum the corrected CNT in the window and refit (no re-folding, no new space-charge fit)."""
+        result = self._last_analysis
+        if not result:
+            return
+        s1, s2 = tof_window(self.TOF, fit_tof_min, fit_tof_max)
+        S = np.sum(result["rfCNT"][:, s1:s2], axis=1)
+        fit = fit_dynamics(result["t_fs"], S, model_name)
+        result.update(S=S, fit_window=(s1, s2), model_name=model_name, p=fit["p"], perr=fit["perr"],
+                      pcov=fit["pcov"], p0=fit["p0"], fit_success=fit["success"], fit_message=fit["message"])
+        result["params"].update(fit_tof_min=fit_tof_min, fit_tof_max=fit_tof_max, model=model_name)
+        result["notes"] = [n for n in result.get("notes", []) if not n.startswith("fit did not converge")]
+        if not fit["success"]:
+            result["notes"].append(f"fit did not converge ({fit['message']}); the curve shown is the starting guess")
+        self._save_params(result["params"])
+        self._log_fit(result)
+        self.btn_export_csv.setEnabled(bool(fit["success"]))
+        self.status.setText(self._status_text(result))
+        self._update_summary(result)
+        self._redraw()
+
+    def refresh_energy_axis(self):
+        """Called by the main window when photon energy, TOF offset or work function change."""
+        if self._last_analysis is not None and self.chk_plots["SC Corr BE"].isChecked():
+            self._redraw()
+
+    def closeEvent(self, event):
+        if self._analysis_worker is not None and self._analysis_worker.isRunning():
+            self._analysis_worker.wait()
+        event.accept()
+
+    # ---------------------------------------------------------- export CSV
+    def _export_fit_to_csv(self):
+        result = self._last_analysis
+        if not result:
+            QMessageBox.warning(self, "No Data", "Run analysis first")
+            return
+        folder_name = os.path.basename(self.folder) if self.folder else "analysis"
+        filename, _ = QFileDialog.getSaveFileName(self, "Export Fit Results to CSV",
+                                                  f"{folder_name}_fit_results.csv", "CSV Files (*.csv)")
+        if not filename:
+            return
+        try:
+            self.write_fit_csv(filename, result)
+            self.status.setText(f"Exported to {os.path.basename(filename)}")
+            QMessageBox.information(self, "Export Successful", f"Fit results saved to:\n{filename}")
+        except Exception as e:
+            logger.exception(f"CSV export failed: {e}")
+            QMessageBox.critical(self, "Export Failed", f"Failed to export CSV:\n{e}")
+
+    def write_fit_csv(self, filename, result):
+        import csv
+        model_name = result["model_name"]
+        model = FIT_MODELS[model_name]
+        p, perr, t_fs, S = result["p"], result["perr"], result["t_fs"], result["S"]
+        s1, s2 = result["fit_window"]
+        with open(filename, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["# TOF Analysis Fit Results"])
+            w.writerow([f"# Folder: {self.folder}"])
+            w.writerow([f"# Model: {model_name}"])
+            w.writerow([f"# Fit Success: {result['fit_success']} ({result.get('fit_message', '')})"])
+            w.writerow([f"# Scans: {_compact_ids(result['scan_ids']) or 'none (no log.dat)'} "
+                        f"({result.get('directions', 'both')}, {result.get('n_sweeps')} sweeps); delays: {result['Npts']}"])
+            if result.get("counts") is not None:
+                w.writerow([f"# Files per delay: {int(np.min(result['counts']))}-{int(np.max(result['counts']))}"])
+            w.writerow([f"# Dynamics window: TOF {self.TOF[s1]:.2f}-{self.TOF[s2 - 1]:.2f} ns (columns {s1}-{s2 - 1})"])
+            if result["sc_applied"] and result["sc_ok"]:
+                a, b, c = result["sc_params"]
+                w.writerow([f"# Space charge a*tau/(b+tau)+c: a={a:.6g}, b={b:.6g}, c={c:.6g}"])
+            w.writerow([])
+            w.writerow(["# FIT PARAMETERS"])
+            w.writerow(["Parameter", "Value", "Error", "Units"])
+            for name, val, err in zip(model["params"], p, perr):
+                w.writerow([name, f"{val:.6f}", f"{err:.6f}", "fs" if name in TIME_PARAMS else "a.u."])
+            w.writerow([])
+            w.writerow(["# DYNAMICS DATA"])
+            w.writerow([f"Delay_{result['t_unit']}", "Signal", "Fit", "Residuals"])
+            fit_curve = model["func"](t_fs, *p)
+            for ti, si, fi in zip(t_fs, S, fit_curve):
+                w.writerow([f"{ti:.6f}", f"{si:.6e}", f"{fi:.6e}", f"{si - fi:.6e}"])
+        logger.info(f"Fit results exported to: {filename}")
+
+    # ------------------------------------------------------------- drawing
+    def _redraw(self):
+        if self._last_analysis is not None:
+            self._create_or_update_artists(self._last_analysis)
 
     def _create_or_update_artists(self, result):
-        """Create or update all plot artists"""
         self.figure.clear()
-        
-        fAVG = result["fAVG"]
-        fCNT = result["fCNT"]
-        rfCNT = result["rfCNT"]
-        rfAVG = result["rfAVG"]
-        edge_positions = result["edge_positions"]
-        fitted_edge = result.get("fitted_edge", np.array([]))
-        S = result["S"]
-        p = result["p"]
-        t_fs = result["t_fs"]
-        fft = result.get("fft")
-        model_name = result.get("model_name", "two_exp")
-
-        # Determine grid layout based on visible plots
-        visible_plots = [name for name in self.ALL_PLOTS if self.chk_plots[name].isChecked()]
-        n_plots = len(visible_plots)
-        
-        if n_plots == 0:
-            return
-
-        # Create grid
-        nrows = (n_plots + 2) // 3
-        ncols = min(n_plots, 3)
-        
         self._plot_artists = {}
-        self._axes_list = []
-        
-        for idx, plot_name in enumerate(visible_plots):
+        visible = [name for name in self.ALL_PLOTS if self.chk_plots[name].isChecked()]
+        if not visible:
+            self.canvas.draw_idle()
+            return
+        ncols = min(len(visible), 3)
+        nrows = (len(visible) + 2) // 3
+        draw = {
+            "Raw Avg": self._draw_raw, "Folded": self._draw_folded, "SC Corrected": self._draw_corrected,
+            "SC Corr BE": self._draw_be, "FFT": self._draw_fft,
+            "Dynamics Log": lambda ax, r: self._draw_dynamics(ax, r, log=True),
+            "Dynamics Lin": lambda ax, r: self._draw_dynamics(ax, r, log=False),
+            "Residuals": self._draw_residuals,
+        }
+        for idx, name in enumerate(visible):
             ax = self.figure.add_subplot(nrows, ncols, idx + 1)
-            self._axes_list.append(ax)
-            
-            cfg = GLOBAL_SETTINGS["plots"].get(plot_name, {})
-            
-            if plot_name == "Raw Avg": 
-                arr = -self.data["analog"]
-                denom = float(np.abs(np.max(arr))) if arr.size else 1.0
-                if denom == 0:
-                    denom = 1.0
-                im = ax.imshow(arr / denom, aspect='auto', origin='lower',
-                              extent=[self.TOF[0], self.TOF[-1], 0, arr.shape[0]],
-                              cmap=cfg.get("cmap", "viridis"),
-                              vmin=cfg.get("vmin", 0.0), vmax=cfg.get("vmax", 0.4))
-                ax.set_title("Raw Avg")
-                ax.set_xlabel("TOF (ns)")
-                ax.set_ylabel("File Index")
-                self.figure.colorbar(im, ax=ax)
-                self._plot_artists[plot_name] = {"ax": ax, "im": im}
-                
-            elif plot_name == "Folded": 
-                denom = float(np.abs(np.max(fCNT))) if fCNT.size else 1.0
-                if denom == 0:
-                    denom = 1.0
-                im = ax.imshow(fCNT / denom, aspect='auto', origin='lower',
-                              extent=[self.TOF[0], self.TOF[-1], t_fs[0], t_fs[-1]],
-                              cmap=cfg.get("cmap", "viridis"),
-                              vmin=cfg.get("vmin", 0.0), vmax=cfg.get("vmax", 0.4))
-                ax.set_title("Folded")
-                ax.set_xlabel("TOF (ns)")
-                ax.set_ylabel("Delay (fs)")
-                if edge_positions.size > 0:
-                    ax.plot(edge_positions, t_fs[:len(edge_positions)], 'r.', ms=2, label='Edge')
-                    if fitted_edge.size > 0:
-                        ax.plot(fitted_edge[:len(t_fs)], t_fs, 'g-', lw=1, label='Fit')
-                    ax.legend()
-                self.figure.colorbar(im, ax=ax)
-                self._plot_artists[plot_name] = {"ax": ax, "im": im}
-                
-            elif plot_name == "SC Corrected":
-                denom = float(np.abs(np.max(rfCNT))) if rfCNT.size else 1.0
-                if denom == 0:
-                    denom = 1.0
-                im = ax.imshow(rfCNT / denom, aspect='auto', origin='lower',
-                              extent=[self.TOF[0], self.TOF[-1], t_fs[0], t_fs[-1]],
-                              cmap=cfg.get("cmap", "viridis"),
-                              vmin=cfg.get("vmin", 0.0), vmax=cfg.get("vmax", 0.4))
-                ax.set_title("SC Corrected")
-                ax.set_xlabel("TOF (ns)")
-                ax.set_ylabel("Delay (fs)")
-                self.figure.colorbar(im, ax=ax)
-                self._plot_artists[plot_name] = {"ax": ax, "im": im}
-                
-            elif plot_name == "SC Corr BE":
-                cal = CalibrationConstants()
-                bin_to_ns = bool(GLOBAL_SETTINGS["data"].get("BIN_TO_NS_FLAG", False))
-                points_per_ns = _safe_float(GLOBAL_SETTINGS["data"].get("POINTS_PER_NS", 1.0 / 0.8))
-                photon_energy = self.main_window.spin_eph.value() if self.main_window is not None else 29.6
-                be_axis = tof_to_binding_energy(self.TOF, photon_energy, cal,
-                                                bin_to_ns=bin_to_ns, points_per_ns=points_per_ns)
-                be_valid = be_axis[np.isfinite(be_axis)]
-                be_min = float(np.min(be_valid)) if be_valid.size else 0.0
-                be_max = float(np.max(be_valid)) if be_valid.size else 1.0
-                denom = float(np.abs(np.max(rfCNT))) if rfCNT.size else 1.0
-                if denom == 0:
-                    denom = 1.0
-                im = ax.imshow(
-                    np.flipud(rfCNT.T) / denom,
-                    aspect='auto',
-                    origin='lower',
-                    extent=[t_fs[0], t_fs[-1], be_min, be_max],
-                    cmap=cfg.get("cmap", "viridis"),
-                    vmin=cfg.get("vmin", 0.0),
-                    vmax=cfg.get("vmax", 0.4),
-                )
-                ax.set_title("SC Corr BE")
-                ax.set_xlabel("Time (fs)")
-                ax.set_ylabel("BE (eV)")
-                self.figure.colorbar(im, ax=ax)
-                self._plot_artists[plot_name] = {"ax": ax, "im": im}
-                
-            elif plot_name == "FFT":
-                if fft: 
-                    ax.semilogy(fft["freq_bins"], fft["power"], 'k-', lw=0.5)
-                    ax.set_title("FFT")
-                    ax.set_xlabel("Frequency bins")
-                    ax.set_ylabel("Power")
-                    ax.grid(True, alpha=0.3)
-                self._plot_artists[plot_name] = {"ax": ax}
-                
-            elif plot_name == "Dynamics Log":
-                ax.semilogy(t_fs, S, 'ko', ms=3, label='Data')
-                if p is not None and len(p) > 0:
-                    if model_name == "one_exp_decay":
-                        fit_curve = self.one_exp_decay(t_fs, *p)
-                    elif model_name == "one_exp":
-                        fit_curve = self.one_exp(t_fs, *p)
-                    else:  # two_exp
-                        fit_curve = self.two_exp(t_fs, *p)
-                    ax.semilogy(t_fs, fit_curve, 'r-', lw=1, label='Fit')
-                ax.set_title("Dynamics (Log)")
-                ax.set_xlabel("Delay (fs)")
-                ax.set_ylabel("Intensity")
-                ax.legend()
-                ax.grid(True, alpha=0.3)
-                self._plot_artists[plot_name] = {"ax": ax}
-                
-            elif plot_name == "Dynamics Lin":
-                ax.plot(t_fs, S, 'ko', ms=3, label='Data')
-                if p is not None and len(p) > 0:
-                    if model_name == "one_exp_decay":
-                        fit_curve = self.one_exp_decay(t_fs, *p)
-                    elif model_name == "one_exp":
-                        fit_curve = self.one_exp(t_fs, *p)
-                    else:  # two_exp
-                        fit_curve = self.two_exp(t_fs, *p)
-                    ax.plot(t_fs, fit_curve, 'r-', lw=1, label='Fit')
-                ax.set_title("Dynamics (Linear)")
-                ax.set_xlabel("Delay (fs)")
-                ax.set_ylabel("Intensity")
-                ax.legend()
-                ax.grid(True, alpha=0.3)
-                self._plot_artists[plot_name] = {"ax": ax}
-                
-            elif plot_name == "Residuals":
-                if p is not None and len(p) > 0:
-                    if model_name == "one_exp_decay":
-                        fit_curve = self.one_exp_decay(t_fs, *p)
-                    elif model_name == "one_exp":
-                        fit_curve = self.one_exp(t_fs, *p)
-                    else:  # two_exp
-                        fit_curve = self.two_exp(t_fs, *p)
-                    residuals = S - fit_curve
-                    ax.plot(t_fs, residuals, 'ko', ms=2)
-                    ax.axhline(0, color='r', linestyle='--', lw=1)
-                ax.set_title("Residuals")
-                ax.set_xlabel("Delay (fs)")
-                ax.set_ylabel("Data - Fit")
-                ax.grid(True, alpha=0.3)
-                self._plot_artists[plot_name] = {"ax": ax}
-
-        self.figure.tight_layout()
+            self._plot_artists[name] = {"ax": ax}
+            try:
+                draw[name](ax, result)
+            except Exception as e:
+                logger.exception(f"Plot '{name}' failed")
+                ax.text(0.5, 0.5, f"{name} failed:\n{e}", ha="center", va="center", transform=ax.transAxes)
         self._artists_initialized = True
-        self.canvas.draw()
+        self.canvas.draw_idle()
+        self._on_plot_selected_for_custom(self.plot_select_combo.currentText())
 
-    def on_scroll(self, event):
-        """Handle mouse scroll for zoom"""
-        pass
+    def _map_columns(self):
+        return tof_window(self.TOF, self.spin_map_tof_min.value(), self.spin_map_tof_max.value())
 
-    def on_press(self, event):
-        """Handle mouse press for pan"""
-        pass
+    def _image(self, ax, name, x, y, M, use_imshow=False):
+        cfg = GLOBAL_SETTINGS["plots"].get(name, {})
+        kw = dict(cmap=cfg.get("cmap", "viridis"), vmin=_safe_float(cfg.get("vmin", 0.0)),
+                  vmax=_safe_float(cfg.get("vmax", 0.4)))
+        if use_imshow:
+            im = ax.imshow(M, aspect="auto", origin="lower", interpolation="nearest",
+                           extent=[x[0], x[-1], y[0], y[-1]], **kw)
+        else:
+            im = ax.pcolormesh(x, y, M, shading="auto", **kw)
+        cbar = self.figure.colorbar(im, ax=ax)
+        cbar.set_label("norm. intensity")
+        self._plot_artists[name].update(im=im, cbar=cbar)
+        return im
 
-    def on_motion(self, event):
-        """Handle mouse motion for pan"""
-        pass
+    def _delay_label(self, result):
+        return "Delay (fs)" if result["t_unit"] == "fs" else "File in range"
 
-    def on_release(self, event):
-        """Handle mouse release"""
-        pass
+    def _corrected(self, result, key="rfCNT"):
+        M = result[key]
+        if self.chk_baseline.isChecked():
+            M = M - M[int(np.argmin(result["t_fs"]))]
+        return M
 
+    def _draw_raw(self, ax, result):
+        i1, i2 = self._map_columns()
+        arr = -np.asarray(self.data["analog"])[:, i1:i2]
+        x, arr = reduce_columns(self.TOF[i1:i2], arr)
+        self._image(ax, "Raw Avg", x, np.array([0, arr.shape[0]]), normalise_max_abs(arr), use_imshow=True)
+        for n in (result["n_start"], result["n_stop"]):
+            ax.axhline(n, color="w", lw=0.8, ls="--")
+        ax.set_title("Raw AVG, all files\n(dashed = analysis range)", fontsize=9)
+        ax.set_xlabel("TOF (ns)")
+        ax.set_ylabel("File index")
+
+    def _tof_at(self, columns):
+        return np.interp(columns, np.arange(self.TOF.size), self.TOF)
+
+    def _draw_folded(self, ax, result):
+        i1, i2 = self._map_columns()
+        t = result["t_fs"]
+        x, M = reduce_columns(self.TOF[i1:i2], result["fCNT"][:, i1:i2])
+        self._image(ax, "Folded", x, t, normalise_max_abs(M))
+        c0, c1 = result["edge_window"]
+        ax.axvline(self.TOF[c0], color="w", lw=0.6, ls=":")
+        ax.axvline(self.TOF[c1 - 1], color="w", lw=0.6, ls=":")
+        if result["edge_raw"] is not None:
+            ax.plot(self._tof_at(c0 + result["edge_raw"]), t, "w.", ms=3, label="edge")
+            ax.plot(self._tof_at(c0 + result["edge_fit"]), t, "r-", lw=1, label="edge fit")
+            ax.legend(fontsize=7, loc="upper right")
+        ax.set_xlim(x[0], x[-1])
+        ax.set_title("Folded CNT\n(dotted = space-charge edge window)", fontsize=9)
+        ax.set_xlabel("TOF (ns)")
+        ax.set_ylabel(self._delay_label(result))
+
+    def _draw_corrected(self, ax, result):
+        i1, i2 = self._map_columns()
+        t = result["t_fs"]
+        x, M = reduce_columns(self.TOF[i1:i2], self._corrected(result)[:, i1:i2])
+        self._image(ax, "SC Corrected", x, t, normalise_max_abs(M))
+        s1, s2 = result["fit_window"]
+        ax.axvline(self.TOF[s1], color="w", lw=0.8, ls="--")
+        ax.axvline(self.TOF[s2 - 1], color="w", lw=0.8, ls="--")
+        title = "Corrected CNT" if result["sc_applied"] else "Folded CNT (no SC correction)"
+        if self.chk_baseline.isChecked():
+            title += " − earliest delay"
+        ax.set_title(title + "\n(dashed = dynamics window)", fontsize=9)
+        ax.set_xlim(x[0], x[-1])
+        ax.set_xlabel("TOF (ns)")
+        ax.set_ylabel(self._delay_label(result))
+
+    def _draw_be(self, ax, result):
+        cal = CalibrationConstants()
+        hv = cal.PHOTON_ENERGY_EV
+        be = tof_to_binding_energy(self.TOF, hv, cal)
+        be_lo, be_hi = -5.0, hv - cal.WORK_FUNCTION_EV
+        # Same TOF range as the other maps: per eV, the slowest electrons (t -> infinity, BE -> hv - W)
+        # are weighted by t^3 and would otherwise swamp the colour scale.
+        m1, m2 = self._map_columns()
+        in_map = np.zeros(self.TOF.size, bool)
+        in_map[m1:m2] = True
+        cols = np.where(in_map & np.isfinite(be) & (be >= be_lo) & (be <= be_hi))[0]
+        if cols.size < 2:
+            ax.text(0.5, 0.5, "No TOF samples of the map range lie in BE -5 eV to hν - W;\n"
+                              "check the energy calibration and the map TOF range",
+                    ha="center", va="center", transform=ax.transAxes)
+            return
+        i1, i2 = int(cols.min()), int(cols.max()) + 1
+        M = self._corrected(result)[:, i1:i2]
+        if cal.JACOBIAN:
+            M = M * energy_density_factor(self.TOF[i1:i2], cal)[None, :]
+        # BE is not linear in TOF: pcolormesh with the real BE of each column
+        y, M = reduce_columns(be[i1:i2], M)
+        self._image(ax, "SC Corr BE", result["t_fs"], y, normalise_max_abs(M).T)
+        self._plot_artists["SC Corr BE"]["cbar"].set_label("norm. intensity per eV" if cal.JACOBIAN
+                                                           else "norm. intensity per TOF sample")
+        ax.set_ylim(np.nanmin(y), np.nanmax(y))
+        ax.set_title(f"Corrected CNT vs BE\nhν = {hv:.2f} eV, "
+                     f"{'Jacobian applied' if cal.JACOBIAN else 'no Jacobian'}", fontsize=9)
+        ax.set_xlabel(self._delay_label(result))
+        ax.set_ylabel("BE (eV)")
+
+    def _draw_fft(self, ax, result):
+        fft = result.get("fft")
+        if not fft or fft["N"] < 3:
+            ax.text(0.5, 0.5, "No FFT", ha="center", va="center", transform=ax.transAxes)
+            return
+        N = fft["N"]
+        k = np.arange(1, N // 2 + 1)
+        ax.semilogy(k, fft["power"][1:N // 2 + 1], "k-", lw=0.7)
+        a, b = fft["files"]
+        title = f"FFT of {fft['channel']} (files {a}-{b - 1})"
+        if fft.get("dt"):
+            title += f"\nperiod (s) = {N * fft['dt']:.0f} / bin"
+        ax.set_title(title, fontsize=9)
+        ax.set_xlabel("Frequency bin")
+        ax.set_ylabel("|FFT|")
+        ax.grid(True, alpha=0.3)
+
+    def _fit_curve(self, result, t):
+        model = FIT_MODELS.get(result.get("model_name"))
+        p = result.get("p")
+        if model is None or p is None or len(p) != len(model["params"]):
+            return None
+        return model["func"](np.asarray(t, float), *p)
+
+    def _draw_dynamics(self, ax, result, log=False):
+        t, S = result["t_fs"], result["S"]
+        s1, s2 = result["fit_window"]
+        colours = {"forward": "tab:blue", "backward": "tab:red"}
+        for name, sw in ((result.get("sweeps") or {}).items() if not log else ()):
+            Sd = np.sum(sw["rfCNT"][:, s1:s2], axis=1)
+            ax.plot(sw["t"], Sd, "o", ms=2.5, mfc="none", color=colours[name], alpha=0.7,
+                    label=f"{name} only ({sw['n_sweeps']} sweeps, scaled)")
+        ax.plot(t, S, "ko", ms=3, label="Data (both)" if result.get("sweeps") else "Data")
+        tt = np.linspace(np.min(t), np.max(t), 1000)
+        fc = self._fit_curve(result, tt)
+        if fc is not None:
+            ax.plot(tt, fc, "r-", lw=1.2, label="Fit" if result["fit_success"] else "Start guess (fit failed)")
+        if log:
+            ax.set_yscale("log")
+        s1, s2 = result["fit_window"]
+        ax.set_title(f"Dynamics ({'log' if log else 'linear'})\nTOF {self.TOF[s1]:.1f}-{self.TOF[s2 - 1]:.1f} ns",
+                     fontsize=9)
+        ax.set_xlabel(self._delay_label(result))
+        ax.set_ylabel("Counts in window")
+        ax.legend(fontsize=7)
+        ax.grid(True, alpha=0.3)
+
+    def _draw_residuals(self, ax, result):
+        t, S = result["t_fs"], result["S"]
+        fc = self._fit_curve(result, t)
+        if fc is not None:
+            ax.plot(t, S - fc, "ko", ms=2)
+        ax.axhline(0, color="r", ls="--", lw=1)
+        ax.set_title("Residuals")
+        ax.set_xlabel(self._delay_label(result))
+        ax.set_ylabel("Data - Fit")
+        ax.grid(True, alpha=0.3)
 
 class BaselineWindow(QMainWindow):
-    """Window for baseline selection and subtraction configuration"""
-    
+    """Choose baseline (reference) files and how to subtract them from the data."""
+
     def __init__(self, parent, baseline_folder, baseline_data):
         super().__init__()
         self.setWindowTitle(f"Baseline Subtraction: {os.path.basename(baseline_folder)}")
         self.resize(1200, 800)
-        
         self.parent_window = parent
         self.baseline_folder = baseline_folder
         self.baseline_data = baseline_data
-        self.baseline_tof = baseline_data["tof"]
+        self.baseline_tof = np.asarray(baseline_data["tof"], float)
         self.baseline_analog = baseline_data["analog"]
         self.baseline_counting = baseline_data["counting"]
-        
         self._updating = False
         self.cbar = None
         self._current_mesh = None
-        
         self._setup_ui()
-        self._init_baseline_view()
-        
+        self._check_file_compatibility()
+        self._update_baseline_view()
+
     def _setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
-        
-        # Left panel: controls
-        layout.addLayout(self._create_controls(), 1)
-        
-        # Right panel: viewer
+        controls = QWidget()
+        controls.setLayout(self._create_controls())
+        layout.addWidget(_scrolled(controls), 1)
         layout.addLayout(self._create_viewer(), 4)
-    
+
     def _create_controls(self):
         v = QVBoxLayout()
-        
-        # ROI Selection Group
-        roi_group = QGroupBox("Baseline ROI (File Index)")
+        intro = QLabel(
+            "<b>Baseline subtraction</b><br>The baseline is a second measurement (for example probe only) "
+            "recorded with the same TOF settings.<br>"
+            "<b>Total average</b>: the mean spectrum of the baseline files in the ROI is subtracted from "
+            "every data file.<br>"
+            "<b>File-by-file</b>: data file n minus baseline file n, for every n present in both folders. "
+            "The ROI then only selects which baseline files are shown here and in the blue profile.<br>"
+            "<b>Load profiles</b> only overlays the profiles in the main window; the data stay unchanged.")
+        intro.setWordWrap(True)
+        intro.setTextFormat(Qt.RichText)
+        v.addWidget(intro)
+
+        roi_group = QGroupBox("Baseline ROI (file index)")
         roi_layout = QGridLayout()
-        
         n_files = self.baseline_analog.shape[0]
-        
         self.spin_file_start = QSpinBox()
         self.spin_file_start.setRange(0, max(0, n_files - 1))
         self.spin_file_start.setValue(0)
         self.spin_file_start.valueChanged.connect(self._update_baseline_view)
-        
         self.spin_file_end = QSpinBox()
         self.spin_file_end.setRange(1, n_files)
         self.spin_file_end.setValue(n_files)
+        self.spin_file_end.setToolTip("Exclusive: files start..end-1")
         self.spin_file_end.valueChanged.connect(self._update_baseline_view)
-        
-        roi_layout.addWidget(QLabel("File Start:"), 0, 0)
+        roi_layout.addWidget(QLabel("First file:"), 0, 0)
         roi_layout.addWidget(self.spin_file_start, 0, 1)
-        roi_layout.addWidget(QLabel("File End:"), 1, 0)
+        roi_layout.addWidget(QLabel("Last file (excl.):"), 1, 0)
         roi_layout.addWidget(self.spin_file_end, 1, 1)
-        
         roi_group.setLayout(roi_layout)
         v.addWidget(roi_group)
-        
-        # Subtraction Mode Group
-        mode_group = QGroupBox("Subtraction Mode")
+
+        mode_group = QGroupBox("Subtraction mode")
         mode_layout = QVBoxLayout()
-        
         self.chk_file_by_file = QCheckBox("File-by-file subtraction")
-        self.chk_file_by_file.setChecked(False)
         self.chk_file_by_file.stateChanged.connect(self._on_mode_changed)
         mode_layout.addWidget(self.chk_file_by_file)
-        
         self.label_mode_info = QLabel("Mode: Total Average")
         self.label_mode_info.setWordWrap(True)
         mode_layout.addWidget(self.label_mode_info)
-        
         mode_group.setLayout(mode_layout)
         v.addWidget(mode_group)
-        
-        # Display mode
+
         display_group = QGroupBox("Display")
         dg = QVBoxLayout()
-        
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Averaging (Analog)", "Counting"])
         self.mode_combo.currentIndexChanged.connect(self._update_baseline_view)
-        dg.addWidget(QLabel("Mode:"))
+        dg.addWidget(QLabel("Channel:"))
         dg.addWidget(self.mode_combo)
-        
         display_group.setLayout(dg)
         v.addWidget(display_group)
-        
-        # Visualization limits (TOF axis - for display only)
-        viz_group = QGroupBox("Visualization Limits (Display Only)")
+
+        viz_group = QGroupBox("TOF range shown (display only)")
         viz_layout = QGridLayout()
-        
         self.spin_tof_min = QDoubleSpinBox()
-        self.spin_tof_min.setDecimals(0)
+        self.spin_tof_min.setDecimals(1)
         self.spin_tof_min.setRange(-1e12, 1e12)
         self.spin_tof_min.setValue(float(np.nanmin(self.baseline_tof)))
         self.spin_tof_min.valueChanged.connect(self._update_baseline_view)
-        
         self.spin_tof_max = QDoubleSpinBox()
-        self.spin_tof_max.setDecimals(0)
+        self.spin_tof_max.setDecimals(1)
         self.spin_tof_max.setRange(-1e12, 1e12)
         self.spin_tof_max.setValue(float(np.nanmax(self.baseline_tof)))
         self.spin_tof_max.valueChanged.connect(self._update_baseline_view)
-        
-        viz_layout.addWidget(QLabel("TOF min:"), 0, 0)
+        viz_layout.addWidget(QLabel("TOF min (ns):"), 0, 0)
         viz_layout.addWidget(self.spin_tof_min, 0, 1)
-        viz_layout.addWidget(QLabel("TOF max:"), 1, 0)
+        viz_layout.addWidget(QLabel("TOF max (ns):"), 1, 0)
         viz_layout.addWidget(self.spin_tof_max, 1, 1)
-        
         viz_group.setLayout(viz_layout)
         v.addWidget(viz_group)
-        
-        v.addSpacing(20)
-        
-        # Action buttons
-        self.btn_load_profiles = QPushButton("Load Profiles")
+
+        self.btn_load_profiles = QPushButton("Load Profiles (overlay only)")
         self.btn_load_profiles.clicked.connect(self._load_profiles_only)
         v.addWidget(self.btn_load_profiles)
-        
         self.btn_apply = QPushButton("Apply Subtraction")
         self.btn_apply.clicked.connect(self._apply_subtraction)
         v.addWidget(self.btn_apply)
-        
-        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel = QPushButton("Cancel (restore original data)")
         self.btn_cancel.clicked.connect(self._cancel)
         v.addWidget(self.btn_cancel)
-        
         self.status_label = QLabel("Ready")
         self.status_label.setWordWrap(True)
         v.addWidget(self.status_label)
-        
         v.addStretch()
         return v
-    
+
     def _create_viewer(self):
         v = QVBoxLayout()
-        self.figure = plt.figure(figsize=(10, 8))
-        self.gs = GridSpec(2, 2, figure=self.figure, width_ratios=[8, 2], 
-                          height_ratios=[2, 8], wspace=0.0, hspace=0.0)
+        self.figure = Figure(figsize=(10, 8), dpi=100)
+        self.gs = GridSpec(2, 2, figure=self.figure, width_ratios=[8, 2], height_ratios=[2, 8],
+                           wspace=0.0, hspace=0.0)
         self.ax_hprof = self.figure.add_subplot(self.gs[0, 0])
         self.ax_main = self.figure.add_subplot(self.gs[1, 0], sharex=self.ax_hprof)
         self.ax_vprof = self.figure.add_subplot(self.gs[1, 1], sharey=self.ax_main)
         self.ax_cbar = self.figure.add_subplot(self.gs[0, 1])
-        plt.setp(self.ax_hprof.get_xticklabels(), visible=False)
-        plt.setp(self.ax_vprof.get_yticklabels(), visible=False)
         self.canvas = FigureCanvas(self.figure)
         v.addWidget(self.canvas)
         return v
-    
-    def _init_baseline_view(self):
-        """Initialize the baseline view on window creation"""
-        self._check_file_compatibility()
-        self._update_baseline_view()
-    
+
     def _check_file_compatibility(self):
-        """Check if file-by-file mode is available"""
-        parent_files = self.parent_window.data["analog"].shape[0] if self.parent_window.data else 0
+        data = self.parent_window.data
+        parent_files = data["analog"].shape[0] if data else 0
         baseline_files = self.baseline_analog.shape[0]
-        
         if baseline_files < parent_files:
             self.chk_file_by_file.setEnabled(False)
             self.chk_file_by_file.setChecked(False)
-            self.status_label.setText(
-                f"⚠️ File-by-file mode unavailable:\n"
-                f"Baseline has {baseline_files} files, "
-                f"main data has {parent_files} files.\n"
-                f"Only averaged subtraction available."
-            )
-            logger.warning(
-                f"Baseline has fewer files ({baseline_files}) than main data ({parent_files}). "
-                f"File-by-file mode disabled."
-            )
+            self.status_label.setText(f"File-by-file mode unavailable: the baseline has {baseline_files} files, "
+                                      f"the data {parent_files}. Only the averaged subtraction is possible.")
         else:
             self.chk_file_by_file.setEnabled(True)
             self.status_label.setText("Ready")
-    
+
     def _on_mode_changed(self, state):
-        """Handle subtraction mode change"""
-        if self.chk_file_by_file.isChecked():
-            if not self.chk_file_by_file.isEnabled():
-                QMessageBox.warning(
-                    self,
-                    "Mode Unavailable",
-                    "File-by-file subtraction is not available because the baseline "
-                    "has fewer files than the main data.\n\n"
-                    "Please use Total Average mode instead."
-                )
-                self.chk_file_by_file.setChecked(False)
-                return
-            self.label_mode_info.setText("Mode: File-by-file")
-        else:
-            self.label_mode_info.setText("Mode: Total Average")
-    
+        self.label_mode_info.setText("Mode: File-by-file (data file n − baseline file n)"
+                                     if self.chk_file_by_file.isChecked() else "Mode: Total Average (ROI mean)")
+
     def _update_baseline_view(self):
-        """Update the baseline visualization"""
         if self._updating:
             return
-        
         self._updating = True
         try:
             mode = self.mode_combo.currentIndex()
-            intensity = self.baseline_analog.copy() if mode == 0 else self.baseline_counting.copy()
-            
-            # Sign correction
-            try:
-                Sign = float(np.sign(intensity[0, np.argmax(np.abs(intensity[0, :]))]))
-                if Sign == 0:
-                    Sign = 1.0
-            except Exception:
-                Sign = 1.0
-            intensity *= Sign
-            
-            # Get TOF limits for visualization
-            tof_min = self.spin_tof_min.value()
-            tof_max = self.spin_tof_max.value()
-            
-            # Get file index limits
-            file_start = self.spin_file_start.value()
-            file_end = self.spin_file_end.value()
-            
+            # same sign rule as the main viewer: AVG negated, CNT as is
+            intensity = (self.baseline_analog if mode == 0 else self.baseline_counting) * (-1.0 if mode == 0 else 1.0)
+            file_start, file_end = self.spin_file_start.value(), self.spin_file_end.value()
             if file_start >= file_end:
+                self.status_label.setText("The first file must come before the last.")
                 return
-            
-            # Filter by TOF
-            idx_tof = np.where((self.baseline_tof >= tof_min) & (self.baseline_tof <= tof_max))[0]
-            if idx_tof.size == 0:
+            lo, hi = sorted((self.spin_tof_min.value(), self.spin_tof_max.value()))
+            idx_tof = np.where((self.baseline_tof >= lo) & (self.baseline_tof <= hi))[0]
+            if idx_tof.size < 2:
                 idx_tof = np.arange(self.baseline_tof.size)
-            
-            tof_filtered = self.baseline_tof[idx_tof]
-            data_filtered = intensity[file_start:file_end, :][:, idx_tof]
-            
-            # Normalize
-            denom = float(np.abs(np.max(data_filtered))) if data_filtered.size else 1.0
-            if denom == 0:
-                denom = 1.0
-            plotted = data_filtered / denom
-
-            # Downsample if needed
-            if data_filtered.shape[1] > MAX_DISPLAY_COLS:
-                step = max(1, data_filtered.shape[1] // MAX_DISPLAY_COLS)
-                data_downsampled = data_filtered[:, ::step]
-                tof_filtered = tof_filtered[::step]
-            else:
-                data_downsampled = data_filtered
-            
-            # Normalize AFTER determining what to plot
-            denom = float(np.abs(np.max(data_downsampled))) if data_downsampled.size else 1.0
-            if denom == 0:
-                denom = 1.0
-            plotted = data_downsampled / denom
-            
+            tof_sel = self.baseline_tof[idx_tof]
+            data_sel = intensity[file_start:file_end][:, idx_tof]
+            x, shown = reduce_columns(tof_sel, data_sel)
             file_indices = np.arange(file_start, file_end)
-            
-            # Clear and plot
             self.ax_main.clear()
-            self._current_mesh = self.ax_main.pcolormesh(
-                tof_filtered, file_indices, plotted,
-                cmap="viridis", vmin=0.0, vmax=0.4, shading="auto"
-            )
-            self.ax_main.set_xlim(float(np.min(tof_filtered)), float(np.max(tof_filtered)))
+            self._current_mesh = self.ax_main.pcolormesh(x, file_indices, normalise_max_abs(shown),
+                                                         cmap="viridis", vmin=0.0, vmax=0.4, shading="auto")
+            self.ax_main.set_xlim(float(x.min()), float(x.max()))
             self.ax_main.set_ylim(file_start, file_end)
             self.ax_main.set_xlabel("TOF (ns)")
-            self.ax_main.set_ylabel("File Index")
-            
-            # Profiles - use unnormalized data
+            self.ax_main.set_ylabel("File index")
             self.ax_hprof.clear()
             self.ax_vprof.clear()
+            self.ax_hprof.plot(tof_sel, data_sel.mean(axis=0), "k-", lw=0.5)
+            self.ax_hprof.set_xlim(float(x.min()), float(x.max()))
+            self.ax_vprof.plot(data_sel.mean(axis=1), file_indices, "k-", lw=0.5)
+            self.ax_vprof.set_ylim(file_start, file_end)
             plt.setp(self.ax_hprof.get_xticklabels(), visible=False)
             plt.setp(self.ax_vprof.get_yticklabels(), visible=False)
-            
-            hprof = np.mean(data_downsampled, axis=0) if data_downsampled.size else np.array([])
-            vprof = np.mean(data_downsampled, axis=1) if data_downsampled.size else np.array([])
-            
-            # Plot profiles
-            if hprof.size and tof_filtered.size == hprof.size:
-                self.ax_hprof.plot(tof_filtered, hprof, "k-", lw=0.5)
-                self.ax_hprof.set_xlim(float(np.min(tof_filtered)), float(np.max(tof_filtered)))
-            
-            if vprof.size:
-                self.ax_vprof.plot(vprof, file_indices, "k-", lw=0.5)
-                self.ax_vprof.set_ylim(file_start, file_end)
-            
-            # Colorbar
-            try:
-                self.ax_cbar.cla()
-                self.cbar = self.figure.colorbar(self._current_mesh, cax=self.ax_cbar)
-            except Exception:
-                pass
-            
+            self.ax_cbar.cla()
+            self.cbar = self.figure.colorbar(self._current_mesh, cax=self.ax_cbar)
             self.canvas.draw_idle()
-            
         finally:
             self._updating = False
-    
+
+    def _roi(self):
+        return self.spin_file_start.value(), self.spin_file_end.value()
+
     def _apply_subtraction(self):
-        """Apply baseline subtraction to parent data"""
-        file_start = self.spin_file_start.value()
-        file_end = self.spin_file_end.value()
-        file_by_file = self.chk_file_by_file.isChecked()
-        
+        file_start, file_end = self._roi()
         if file_start >= file_end:
-            QMessageBox.warning(self, "Invalid ROI", "File Start must be less than File End")
+            QMessageBox.warning(self, "Invalid ROI", "The first file must come before the last.")
             return
-        
-        # Prepare subtraction parameters
-        subtraction_params = {
-            "baseline_data": self.baseline_data,
-            "file_start": file_start,
-            "file_end": file_end,
-            "file_by_file": file_by_file
-        }
-        
-        # Call parent's subtraction method
-        self.parent_window._apply_baseline_subtraction(subtraction_params)
-        
-        self.status_label.setText("✅ Subtraction applied!")
-
-
+        ok = self.parent_window._apply_baseline_subtraction({
+            "baseline_data": self.baseline_data, "file_start": file_start, "file_end": file_end,
+            "file_by_file": self.chk_file_by_file.isChecked()})
+        self.status_label.setText("Subtraction applied." if ok else "Subtraction failed, see the message.")
 
     def _load_profiles_only(self):
-        """Load baseline profiles for display without applying subtraction"""
-        file_start = self.spin_file_start.value()
-        file_end = self.spin_file_end.value()
-        
+        file_start, file_end = self._roi()
         if file_start >= file_end:
-            QMessageBox.warning(self, "Invalid ROI", "File Start must be less than File End")
+            QMessageBox.warning(self, "Invalid ROI", "The first file must come before the last.")
             return
-        
-        # Store baseline data AND the ROI used
-        self.parent_window._baseline_data = self.baseline_data
-        self.parent_window._baseline_roi = {  # ADD THESE 3 LINES
-            "file_start": file_start,
-            "file_end": file_end
-        }
-        
-        # Preserve original data if not already preserved
-        if self.parent_window._original_data is None:
-            self.parent_window._original_data = {
-                "analog": self.parent_window.data["analog"].copy(),
-                "counting": self.parent_window.data["counting"].copy(),
-                "tof": self.parent_window.data["tof"].copy()
-            }
-            logger.info("Original data preserved for baseline profile display")
-        
-        # Update main window plot to show profiles
-        self.parent_window.update_plot()
-        
-        self.status_label.setText("✅ Baseline profiles loaded for display!")
-        logger.info(f"Baseline profiles loaded from files {file_start}-{file_end} (no subtraction applied)")
+        self.parent_window.show_baseline_profiles(self.baseline_data, file_start, file_end)
+        self.status_label.setText("Baseline profiles shown in the main window (data unchanged).")
 
-    
     def _cancel(self):
-        """Cancel and reset to original data"""
         self.parent_window._reset_baseline()
         self.close()
-
-
 
 
 class TOFExplorer(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("TOF Explorer 2026")
-        # Auto-size to fit screen properly
         from PyQt5.QtWidgets import QDesktopWidget
         screen = QDesktopWidget().screenGeometry()
-        
-        # Use 85% of screen width and 80% of screen height
-        width = int(screen.width() * 0.85)
-        height = int(screen.height() * 0.80)
-        
-        # Ensure minimum usable size
-        width = max(width, 1200)
-        height = max(height, 700)
-        
-        self.resize(width, height)
+        self.resize(max(int(screen.width() * 0.85), 1200), max(int(screen.height() * 0.80), 700))
 
         self.data = None
         self.folder = None
+        self.loader = None
         self._analysis_window = None
         self._baseline_window = None
-        self._baseline_data = None
-        self._original_data = None
         self._baseline_loader = None
-        self._baseline_roi = None 
-        
-        self.coord_label = None  # Will be created in _create_right_panel
-
+        self._baseline_data = None     # baseline folder data (overlay and/or subtraction)
+        self._original_data = None     # raw data while a baseline is in use
+        self._baseline_roi = None
+        self._baseline_params = None   # what was subtracted (None = nothing)
+        self._calib_confirmed = False
+        self.coord_label = None
         self._updating = False
-        # ... rest of __init__
         self.cbar = None
         self._current_mesh = None
-        self._current_mesh_shape = None
-        self._current_x_centers = None
-
         self._last_axis_mode = None
-# Peak selection state
         self._peak_selection_active = False
         self._peak_selection_start = None
-        self._peak_selection_rect = None
         self._peak_fit_lines = []
-        self._peak_fit_text = None
-        self._peak_current_profile = None  # 'horizontal' or 'vertical'
-        # Debounce timers
-        self._calib_debounce_timer = QTimer(self)
-        self._calib_debounce_timer.setSingleShot(True)
-        self._calib_debounce_timer.timeout.connect(self._apply_view_calib)
-
-        self._color_debounce_timer = QTimer(self)
-        self._color_debounce_timer.setSingleShot(True)
-        self._color_debounce_timer.timeout.connect(self._apply_color_limits)
-
-        self._limit_debounce_timer = QTimer(self)
-        self._limit_debounce_timer.setSingleShot(True)
-        self._limit_debounce_timer.timeout.connect(self.update_plot)
+        self._peak_current_profile = None
 
         self.watch_timer = QTimer(self)
         self.watch_timer.setInterval(30_000)
@@ -2271,25 +2480,26 @@ class TOFExplorer(QMainWindow):
             if GLOBAL_SETTINGS.get("ui", {}).get("auto_watch", False):
                 self.watch_checkbox.setChecked(True)
 
+    # ------------------------------------------------------------------ UI
     def _setup_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
-        layout.addLayout(self._create_left_panel(), 2)
+        left = QWidget()
+        left.setLayout(self._create_left_panel())
+        layout.addWidget(_scrolled(left), 2)
         layout.addLayout(self._create_right_panel(), 5)
 
     def _create_left_panel(self):
         v = QVBoxLayout()
-
         self.btn_load = QPushButton("Load Folder")
         self.btn_load.clicked.connect(self._dlg_load)
         v.addWidget(self.btn_load)
-
         self.pbar = QProgressBar()
         v.addWidget(self.pbar)
         self.progress_label = QLabel("Idle")
+        self.progress_label.setWordWrap(True)
         v.addWidget(self.progress_label)
-
         self.watch_checkbox = QCheckBox("Auto watch folder (30s)")
         self.watch_checkbox.stateChanged.connect(self._toggle_watch)
         v.addWidget(self.watch_checkbox)
@@ -2299,195 +2509,130 @@ class TOFExplorer(QMainWindow):
         self.btn_analyze.clicked.connect(self.open_analysis)
         v.addWidget(self.btn_analyze)
         self.btn_export_pdf = QPushButton("Export Plot as PDF")
-        self.btn_export_pdf.setEnabled(False)  # Enable after data loads
-        self.btn_export_pdf.clicked.connect(self._export_plot_to_pdf)
+        self.btn_export_pdf.setEnabled(False)
+        self.btn_export_pdf.clicked.connect(lambda: self._export_plot_to_pdf())
         v.addWidget(self.btn_export_pdf)
-
         self.btn_load_baseline = QPushButton("Load Baseline")
         self.btn_load_baseline.setEnabled(False)
-        self.btn_load_baseline.clicked.connect(self._load_baseline)
+        self.btn_load_baseline.clicked.connect(lambda: self._load_baseline())
         v.addWidget(self.btn_load_baseline)
-
         self.btn_reset_baseline = QPushButton("Reset Baseline Subtraction")
         self.btn_reset_baseline.setEnabled(False)
         self.btn_reset_baseline.clicked.connect(self._reset_baseline)
         v.addWidget(self.btn_reset_baseline)
+        v.addSpacing(12)
 
-        v.addSpacing(20)
-
-        display_group = QGroupBox("Display Controls")
+        display_group = QGroupBox("Display")
         dg = QVBoxLayout()
-
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Averaging (Analog)", "Counting"])
         self.mode_combo.currentIndexChanged.connect(self.update_plot)
-        dg.addWidget(QLabel("Mode:"))
+        dg.addWidget(QLabel("Channel:"))
         dg.addWidget(self.mode_combo)
-
-
-
-        self.chk_calibrate = QCheckBox("Calibrate axis")
-        self.chk_calibrate.stateChanged.connect(lambda *_: (self._axis_mode_changed(force=False), self.update_plot()))
+        self.chk_invert = QCheckBox("Invert sign of the plot")
+        self.chk_invert.setToolTip("Multiplies the displayed data by −1: map, profiles, peak fits and PDF export.\n"
+                                   "By default AVG is shown negated (the analog signal is negative) and CNT as is.")
+        self.chk_invert.setChecked(bool(GLOBAL_SETTINGS["ui"].get("invert_sign", False)))
+        self.chk_invert.stateChanged.connect(self._on_invert_changed)
+        dg.addWidget(self.chk_invert)
+        self.chk_calibrate = QCheckBox("Energy axis")
+        self.chk_calibrate.stateChanged.connect(self._on_axis_controls_changed)
         dg.addWidget(self.chk_calibrate)
-
         self.calib_combo = QComboBox()
         self.calib_combo.addItems(["TOF", "KE", "BE"])
-        self.calib_combo.currentIndexChanged.connect(lambda *_: (self._axis_mode_changed(force=False), self.update_plot()))
-        dg.addWidget(QLabel("Calibration:"))
+        self.calib_combo.currentIndexChanged.connect(self._on_axis_controls_changed)
+        dg.addWidget(QLabel("Axis:"))
         dg.addWidget(self.calib_combo)
-
-
-        self.spin_eph = QDoubleSpinBox()
-        self.spin_eph.setRange(0, 100)
-        self.spin_eph.setDecimals(3)
-        self.spin_eph.setValue(29.6)
-        self.spin_eph.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_eph.editingFinished.connect(self._on_photon_energy_changed)
-        dg.addWidget(QLabel("Photon E (eV):"))
-        dg.addWidget(self.spin_eph)
-
-        self.spin_view_tof_offset = QDoubleSpinBox()
-        self.spin_view_tof_offset.setDecimals(3)
-        self.spin_view_tof_offset.setRange(-1000, 1000)
-        self.spin_view_tof_offset.setSingleStep(0.01)
-        self.spin_view_tof_offset.setValue(_safe_float(GLOBAL_SETTINGS["calibration"]["TOF_OFFSET_NS"]))
-        self.spin_view_tof_offset.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_view_tof_offset.editingFinished.connect(self._apply_view_calib)
-        dg.addWidget(QLabel("TOF offset (ns):"))
-        dg.addWidget(self.spin_view_tof_offset)
-
-        self.spin_view_workfunc = QDoubleSpinBox()
-        self.spin_view_workfunc.setDecimals(3)
-        self.spin_view_workfunc.setRange(-10, 10)
-        self.spin_view_workfunc.setSingleStep(0.01)
-        self.spin_view_workfunc.setValue(_safe_float(GLOBAL_SETTINGS["calibration"]["WORK_FUNCTION_EV"]))
-        self.spin_view_workfunc.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_view_workfunc.editingFinished.connect(self._apply_view_calib)
-        dg.addWidget(QLabel("Work function (eV):"))
-        dg.addWidget(self.spin_view_workfunc)
-        
-       
+        self.calib_label = QLabel("")
+        self.calib_label.setStyleSheet("QLabel { color:#333; font-size:11px; }")
+        self.calib_label.setWordWrap(True)
+        dg.addWidget(self.calib_label)
+        self.btn_calib = QPushButton("Energy calibration…")
+        self.btn_calib.setToolTip("Photon energy, TOF offset, work function, flight length, Jacobian")
+        self.btn_calib.clicked.connect(lambda: self.open_calibration())
+        dg.addWidget(self.btn_calib)
+        self._update_calib_label()
         self.cmap_combo = QComboBox()
         cmap_list = GLOBAL_SETTINGS["ui"]["colormaps"]
-        self. cmap_combo.addItems(cmap_list)
-        current_cmap = GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("cmap", "viridis")
+        self.cmap_combo.addItems(cmap_list)
+        current_cmap = GLOBAL_SETTINGS["plots"]["Viewer"].get("cmap", "viridis")
         if current_cmap in cmap_list:
             self.cmap_combo.setCurrentText(current_cmap)
         self.cmap_combo.currentIndexChanged.connect(self._on_cmap_changed)
         dg.addWidget(QLabel("Colormap:"))
         dg.addWidget(self.cmap_combo)
-        
         display_group.setLayout(dg)
         v.addWidget(display_group)
 
         limits = QGroupBox("Plot Limits")
         lg = QGridLayout()
-
         self.spin_xmin = QDoubleSpinBox()
-        self.spin_xmin.setDecimals(0)
-        self.spin_xmin.setRange(-1e12, 1e12)
-        self.spin_xmin.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_xmin.editingFinished.connect(self._apply_limits)
-
         self.spin_xmax = QDoubleSpinBox()
-        self.spin_xmax.setDecimals(0)
-        self.spin_xmax.setRange(-1e12, 1e12)
-        self.spin_xmax.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_xmax.editingFinished.connect(self._apply_limits)
-
+        for s in (self.spin_xmin, self.spin_xmax):
+            s.setDecimals(2)
+            s.setRange(-1e12, 1e12)
+            s.setKeyboardTracking(False)
+            s.editingFinished.connect(self._apply_limits)
         self.spin_ymin = QSpinBox()
-        self.spin_ymin.setRange(0, 100000)
-        self.spin_ymin.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_ymin.editingFinished.connect(self._apply_limits)
-
         self.spin_ymax = QSpinBox()
-        self.spin_ymax.setRange(0, 100000)
-        self.spin_ymax.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_ymax.editingFinished.connect(self._apply_limits)
-
+        for s in (self.spin_ymin, self.spin_ymax):
+            s.setRange(0, 10**8)
+            s.setKeyboardTracking(False)
+            s.editingFinished.connect(self._apply_limits)
         self.spin_cmin = QDoubleSpinBox()
-        self.spin_cmin.setDecimals(3)
-        self.spin_cmin.setRange(-1e12, 1e12)
-        self.spin_cmin.setSingleStep(0.01)
-        self.spin_cmin.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_cmin.editingFinished.connect(self._apply_color_limits)
-
         self.spin_cmax = QDoubleSpinBox()
-        self.spin_cmax.setDecimals(3)
-        self.spin_cmax.setRange(-1e12, 1e12)
-        self.spin_cmax.setSingleStep(0.01)
-        self.spin_cmax.setKeyboardTracking(False)  # Only update on Enter/focus loss
-        self.spin_cmax.editingFinished.connect(self._apply_color_limits)
-
-        
-        lg.addWidget(QLabel("X min:"), 0, 0)
-        lg.addWidget(self.spin_xmin, 0, 1)
-        lg.addWidget(QLabel("X max:"), 1, 0)
-        lg.addWidget(self.spin_xmax, 1, 1)
-        lg.addWidget(QLabel("Y min:"), 2, 0)
-        lg.addWidget(self.spin_ymin, 2, 1)
-        lg.addWidget(QLabel("Y max:"), 3, 0)
-        lg.addWidget(self.spin_ymax, 3, 1)
-        lg.addWidget(QLabel("Color min:"), 4, 0)
-        lg.addWidget(self.spin_cmin, 4, 1)
-        lg.addWidget(QLabel("Color max:"), 5, 0)
-        lg.addWidget(self.spin_cmax, 5, 1)
-
+        for s in (self.spin_cmin, self.spin_cmax):
+            s.setDecimals(3)
+            s.setRange(-1e12, 1e12)
+            s.setSingleStep(0.01)
+            s.setKeyboardTracking(False)
+            s.editingFinished.connect(self._apply_color_limits)
+        for row, (lab, s) in enumerate([("X min:", self.spin_xmin), ("X max:", self.spin_xmax),
+                                        ("Y min (file):", self.spin_ymin), ("Y max (file, excl.):", self.spin_ymax),
+                                        ("Color min:", self.spin_cmin), ("Color max:", self.spin_cmax)]):
+            lg.addWidget(QLabel(lab), row, 0)
+            lg.addWidget(s, row, 1)
         limits.setLayout(lg)
         v.addWidget(limits)
 
-        # ==================== Peak Analysis ====================
         peak_group = QGroupBox("Peak Analysis (Profiles)")
         peak_layout = QVBoxLayout()
-
-        peak_info = QLabel("Enable selection, then click and drag\non horizontal or vertical profile to fit peak.")
+        peak_info = QLabel("Enable selection, then click and drag on the top or right profile to fit a "
+                           "Gaussian to that range. The fit uses exactly the profile shown (same sign, "
+                           "rows, columns and Jacobian).")
         peak_info.setWordWrap(True)
         peak_info.setStyleSheet("QLabel { color: #666; font-size: 10px; }")
         peak_layout.addWidget(peak_info)
-
         self.btn_enable_peak = QPushButton("Enable Peak Selection")
         self.btn_enable_peak.setCheckable(True)
-        self.btn_enable_peak.setEnabled(False)  # Enabled after data load
+        self.btn_enable_peak.setEnabled(False)
         self.btn_enable_peak.clicked.connect(self._toggle_peak_selection)
         peak_layout.addWidget(self.btn_enable_peak)
-
-
         self.peak_result_label = QLabel("FWHM: ---")
-        self.peak_result_label.setStyleSheet("QLabel { font-family: monospace; padding: 5px; background-color: #f0f0f0; border: 1px solid #d0d0d0; }")
+        self.peak_result_label.setStyleSheet("QLabel { font-family: monospace; padding: 5px; "
+                                             "background-color: #f0f0f0; border: 1px solid #d0d0d0; }")
         self.peak_result_label.setWordWrap(True)
         peak_layout.addWidget(self.peak_result_label)
-
         self.btn_clear_peaks = QPushButton("Clear Peak Fits")
         self.btn_clear_peaks.clicked.connect(self._clear_peak_fits)
         self.btn_clear_peaks.setEnabled(False)
         peak_layout.addWidget(self.btn_clear_peaks)
-
-
         peak_group.setLayout(peak_layout)
         v.addWidget(peak_group)
-
         v.addStretch()
         return v
 
-
     def _create_right_panel(self):
         v = QVBoxLayout()
-        
-        # Add coordinate tracker at the top - compact version
         self.coord_label = QLabel("X: --- | Y: ---")
-        self.coord_label.setStyleSheet(
-            "QLabel { "
-            "font-family: monospace; "
-            "padding: 2px 5px; "
-            "background-color: #f0f0f0; "
-            "border: 1px solid #d0d0d0; "
-            "}"
-        )
-        self.coord_label.setMaximumHeight(25)  # Limit height to one line
+        self.coord_label.setStyleSheet("QLabel { font-family: monospace; padding: 2px 5px; "
+                                       "background-color: #f0f0f0; border: 1px solid #d0d0d0; }")
+        self.coord_label.setMaximumHeight(25)
         v.addWidget(self.coord_label)
-        
-        self.figure = plt.figure(figsize=(10, 8))
-        self.gs = GridSpec(2, 2, figure=self.figure, width_ratios=[8, 2], height_ratios=[2, 8], wspace=0.0, hspace=0.0)
+        # Embedded figure: a plain Figure, not plt.figure (pyplot would keep its own copy alive)
+        self.figure = Figure(figsize=(10, 8), dpi=100)
+        self.gs = GridSpec(2, 2, figure=self.figure, width_ratios=[8, 2], height_ratios=[2, 8],
+                           wspace=0.0, hspace=0.0)
         self.ax_hprof = self.figure.add_subplot(self.gs[0, 0])
         self.ax_main = self.figure.add_subplot(self.gs[1, 0], sharex=self.ax_hprof)
         self.ax_vprof = self.figure.add_subplot(self.gs[1, 1], sharey=self.ax_main)
@@ -2495,68 +2640,74 @@ class TOFExplorer(QMainWindow):
         plt.setp(self.ax_hprof.get_xticklabels(), visible=False)
         plt.setp(self.ax_vprof.get_yticklabels(), visible=False)
         self.canvas = FigureCanvas(self.figure)
-        
-        # Connect mouse motion event
         self.canvas.mpl_connect('motion_notify_event', self._on_mouse_move)
         self.canvas.mpl_connect('button_press_event', self._on_canvas_click)
         self.canvas.mpl_connect('button_release_event', self._on_canvas_release)
-        
-        v.addWidget(self.canvas)
-        return v
-        
-        self.figure = plt.figure(figsize=(10, 8))
-        self.gs = GridSpec(2, 2, figure=self.figure, width_ratios=[8, 2], height_ratios=[2, 8], wspace=0.0, hspace=0.0)
-        self.ax_hprof = self.figure.add_subplot(self.gs[0, 0])
-        self.ax_main = self.figure.add_subplot(self.gs[1, 0], sharex=self.ax_hprof)
-        self.ax_vprof = self.figure.add_subplot(self.gs[1, 1], sharey=self.ax_main)
-        self.ax_cbar = self.figure.add_subplot(self.gs[0, 1])
-        plt.setp(self.ax_hprof.get_xticklabels(), visible=False)
-        plt.setp(self.ax_vprof.get_yticklabels(), visible=False)
-        self.canvas = FigureCanvas(self.figure)
-        
-        # Connect mouse motion event
-        self.canvas.mpl_connect('motion_notify_event', self._on_mouse_move)
-        
         v.addWidget(self.canvas)
         return v
 
+    # ------------------------------------------------------- energy axis
     def _axis_mode(self):
-        if self.chk_calibrate.isChecked():
-            return self.calib_combo.currentText()
-        return "TOF"
+        return self.calib_combo.currentText() if self.chk_calibrate.isChecked() else "TOF"
+
+    def _axis_unit(self):
+        return "ns" if self._axis_mode() == "TOF" else "eV"
 
     def _compute_axis(self, tof):
         cal = CalibrationConstants()
-        if self._axis_mode() == "KE":
-            return tof_to_ke(
-                tof, cal,
-                bin_to_ns=bool(GLOBAL_SETTINGS["data"].get("BIN_TO_NS_FLAG", False)),
-                points_per_ns=_safe_float(GLOBAL_SETTINGS["data"].get("POINTS_PER_NS", 1.0/0.8))
-            )
-        if self._axis_mode() == "BE":
-            return tof_to_binding_energy(
-                tof, _safe_float(self.spin_eph.value(), 29.6), cal,
-                bin_to_ns=bool(GLOBAL_SETTINGS["data"].get("BIN_TO_NS_FLAG", False)),
-                points_per_ns=_safe_float(GLOBAL_SETTINGS["data"].get("POINTS_PER_NS", 1.0/0.8))
-            )
-        return tof
+        mode = self._axis_mode()
+        if mode == "KE":
+            return tof_to_ke(tof, cal)
+        if mode == "BE":
+            return tof_to_binding_energy(tof, cal.PHOTON_ENERGY_EV, cal)
+        return np.asarray(tof, dtype=float)
+
+    def _update_calib_label(self):
+        self.calib_label.setText(calibration_summary())
+
+    def open_calibration(self, values=None):
+        """Pop-up for the energy calibration; `values` (dialog keys) applies them without asking."""
+        if values is None:
+            dlg = make_calibration_dialog(self)
+            if dlg.exec_() != QDialog.Accepted:
+                return False
+            values = dlg.values()
+        calibration_from_values(values)
+        self._calib_confirmed = True
+        self._update_calib_label()
+        self._axis_mode_changed(force=True)
+        self.update_plot()
+        self._refresh_analysis_energy()
+        return True
+
+    def _on_axis_controls_changed(self, *_):
+        # The first switch to an energy axis asks for the calibration (once per session)
+        if self._axis_mode() != "TOF" and not self._calib_confirmed:
+            self._calib_confirmed = True  # ask once, even if the pop-up is cancelled
+            self.open_calibration()
+        self._axis_mode_changed(force=False)
+        self.update_plot()
 
     def _reset_x_limits_to_axis(self, axis):
         axis = np.asarray(axis, dtype=float)
         axis = axis[np.isfinite(axis)]
         if axis.size == 0:
             return
-        xmin = float(np.min(axis))
-        xmax = float(np.max(axis))
+        xmin, xmax = float(np.min(axis)), float(np.max(axis))
+        # Samples just after the TOF offset have absurd energies (~1e6 eV), so start
+        # KE at most at hv and BE at least at -5 eV; the boxes can still be typed freely.
+        mode = self._axis_mode()
+        hv = CalibrationConstants().PHOTON_ENERGY_EV
+        if mode == "KE" and xmin < hv:
+            xmax = min(xmax, hv)
+        elif mode == "BE" and xmax > -5.0:
+            xmin = max(xmin, -5.0)
         if xmin == xmax:
             xmax = xmin + 1.0
-
-        self.spin_xmin.blockSignals(True)
-        self.spin_xmax.blockSignals(True)
-        self.spin_xmin.setValue(xmin)
-        self.spin_xmax.setValue(xmax)
-        self.spin_xmin.blockSignals(False)
-        self.spin_xmax.blockSignals(False)
+        for s, val in ((self.spin_xmin, xmin), (self.spin_xmax, xmax)):
+            s.blockSignals(True)
+            s.setValue(val)
+            s.blockSignals(False)
 
     def _axis_mode_changed(self, force=False):
         if not self.data:
@@ -2564,75 +2715,44 @@ class TOFExplorer(QMainWindow):
         mode = self._axis_mode()
         if force or (mode != self._last_axis_mode):
             self._last_axis_mode = mode
-            axis = self._compute_axis(self.data["tof"])
-            self._reset_x_limits_to_axis(axis)
+            self._reset_x_limits_to_axis(self._compute_axis(self.data["tof"]))
 
-    def _on_photon_energy_changed(self):
-        """Handle photon energy change - only affects BE mode"""
-        if self._axis_mode() == "BE":
-            # Recalculate axis and reset limits only in BE mode
-            self._axis_mode_changed(force=True)
-        # Always update plot to show the new value in UI
-        self.update_plot()
+    def _refresh_analysis_energy(self):
+        """Redraw the analysis window's BE map after a calibration change."""
+        if self._analysis_window is not None and self._analysis_window.isVisible():
+            self._analysis_window.refresh_energy_axis()
 
-
+    # ------------------------------------------------------ colours/limits
     def _apply_color_limits(self):
-        try:
-            new_vmin = _safe_float(self.spin_cmin.value(), DEFAULT_SETTINGS["plots"]["Raw Avg"]["vmin"])
-            new_vmax = _safe_float(self.spin_cmax.value(), DEFAULT_SETTINGS["plots"]["Raw Avg"]["vmax"])
-            GLOBAL_SETTINGS["plots"].setdefault("Raw Avg", {})["vmin"] = new_vmin
-            GLOBAL_SETTINGS["plots"].setdefault("Raw Avg", {})["vmax"] = new_vmax
-            save_settings(GLOBAL_SETTINGS)
-
-            mesh = getattr(self, "_current_mesh", None)
-            if mesh is not None and hasattr(mesh, "set_clim"):
-                mesh.set_clim(new_vmin, new_vmax)
-                if self.cbar is not None:
-                    try:
-                        self.cbar.update_normal(mesh)
-                    except Exception:
-                        pass
-                self.canvas.draw_idle()
-            else:
-                self.update_plot()
-        except Exception:
-            logger.exception("_apply_color_limits failed")
-
-    def _limit_changed(self):
-        if not self._updating:
-            self._limit_debounce_timer.start(150)
+        cfg = GLOBAL_SETTINGS["plots"]["Viewer"]
+        cfg["vmin"], cfg["vmax"] = self.spin_cmin.value(), self.spin_cmax.value()
+        save_settings(GLOBAL_SETTINGS)
+        mesh = self._current_mesh
+        if mesh is not None:
+            mesh.set_clim(cfg["vmin"], cfg["vmax"])
+            self.canvas.draw_idle()
+        else:
+            self.update_plot()
 
     def _apply_limits(self):
-        """Apply limit changes immediately (called on Enter key or focus loss)"""
         if not self._updating:
             self.update_plot()
 
-
-
-
     def _on_cmap_changed(self):
-        """Handle colormap selection change"""
-        new_cmap = self.cmap_combo.currentText()
-        GLOBAL_SETTINGS["plots"]["Raw Avg"]["cmap"] = new_cmap
+        GLOBAL_SETTINGS["plots"]["Viewer"]["cmap"] = self.cmap_combo.currentText()
         save_settings(GLOBAL_SETTINGS)
         self.update_plot()
 
-    def _apply_view_calib(self):
-        GLOBAL_SETTINGS["calibration"]["TOF_OFFSET_NS"] = _safe_float(self.spin_view_tof_offset.value())
-        GLOBAL_SETTINGS["calibration"]["WORK_FUNCTION_EV"] = _safe_float(self.spin_view_workfunc.value())
-        save_settings(GLOBAL_SETTINGS)
-        self._axis_mode_changed(force=True)
-        self.update_plot()
-        if self._analysis_window is not None:
-            self._analysis_window.spin_tof_offset.setValue(_safe_float(GLOBAL_SETTINGS["calibration"]["TOF_OFFSET_NS"]))
-            self._analysis_window.spin_workfunc.setValue(_safe_float(GLOBAL_SETTINGS["calibration"]["WORK_FUNCTION_EV"]))
-
+    # ------------------------------------------------------------- loading
     def _dlg_load(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Folder")
         if folder:
             self._start_loading(folder)
 
     def _start_loading(self, folder):
+        if self.loader is not None and self.loader.isRunning():
+            self.progress_label.setText("Still loading the previous folder; try again in a moment.")
+            return
         GLOBAL_SETTINGS["ui"]["last_folder"] = folder
         save_settings(GLOBAL_SETTINGS)
         self.folder = folder
@@ -2640,13 +2760,20 @@ class TOFExplorer(QMainWindow):
         self.progress_label.setText("Loading files...")
         self.btn_load.setEnabled(False)
         self.btn_analyze.setEnabled(False)
-
         self.loader = FastLoader(folder)
         self.loader.progress.connect(lambda p: self.pbar.setValue(int(p * 0.5)))
         self.loader.finished.connect(self._on_loaded)
         self.loader.start()
 
-    
+    def _clear_baseline_state(self):
+        self._baseline_data = None
+        self._original_data = None
+        self._baseline_roi = None
+        self._baseline_params = None
+        self.btn_reset_baseline.setEnabled(False)
+        if self._baseline_window is not None:
+            self._baseline_window.close()
+            self._baseline_window = None
 
     def _on_loaded(self, data):
         self.btn_load.setEnabled(True)
@@ -2655,57 +2782,42 @@ class TOFExplorer(QMainWindow):
             self.pbar.setValue(0)
             self.progress_label.setText("Error")
             return
-
+        # a baseline belonged to the previous data set
+        self._clear_baseline_state()
         self.data = data
-        self.btn_analyze.setEnabled(True)
-        self.btn_export_pdf.setEnabled(True)
-        self.btn_load_baseline.setEnabled(True)
-        self.btn_enable_peak.setEnabled(True)  # Enable peak selection
-
+        for b in (self.btn_analyze, self.btn_export_pdf, self.btn_load_baseline, self.btn_enable_peak):
+            b.setEnabled(True)
         self._init_spinboxes()
         self._axis_mode_changed(force=True)
-
         self.pbar.setValue(50)
         self.progress_label.setText("Loaded, rendering...")
         self.update_plot()
 
-        if self.folder:
-            current_files_on_disk = sorted(glob.glob(os.path.join(self.folder, "TOF*.dat")))
-            n_files_in_memory = self.data["analog"].shape[0]
-            
-            if data.get("cached"):
-                # Loaded from cache - might have fewer files than on disk
-                # Set last_file_list to match what's in memory (first N files)
-                self.last_file_list = current_files_on_disk[:n_files_in_memory]
-                logger.info(f"Loaded from cache: {n_files_in_memory} files. Watch list initialized.")
-                
-                # Check if there are newer files
-                if len(current_files_on_disk) > n_files_in_memory:
-                    logger.info(f"Found {len(current_files_on_disk) - n_files_in_memory} newer files on disk.")
-                    logger.info("They will be detected on next auto-watch poll.")
-            else:
-                # Fresh load - should match exactly
-                self.last_file_list = current_files_on_disk
-                logger.info(f"Fresh load: {n_files_in_memory} files loaded and tracked.")
-
+        files_on_disk = list_tof_files(self.folder)
+        n_mem = self.data["analog"].shape[0]
+        self.last_file_list = files_on_disk[:n_mem]
+        msg = f"{n_mem} files" + (" (from cache)" if data.get("cached") else "")
+        if data.get("stopped_at"):
+            name, why = data["stopped_at"]
+            msg += f"; stopped at {name}: {why}"
+        self.progress_label.setText(msg)
+        if data.get("cached") and len(files_on_disk) > n_mem:
+            # bring the cache up to date with files written since it was saved
+            self._append_new_files(files_on_disk[n_mem:])
 
     def _init_spinboxes(self):
-        for s in [self.spin_xmin, self.spin_xmax, self.spin_ymin, self.spin_ymax, self.spin_cmin, self.spin_cmax]:
+        spins = [self.spin_xmin, self.spin_xmax, self.spin_ymin, self.spin_ymax, self.spin_cmin, self.spin_cmax]
+        for s in spins:
             s.blockSignals(True)
-
         tof = self.data["tof"]
-        n_files = self.data["analog"].shape[0]
         self.spin_xmin.setValue(float(np.nanmin(tof)))
         self.spin_xmax.setValue(float(np.nanmax(tof)))
         self.spin_ymin.setValue(0)
-        self.spin_ymax.setValue(n_files)
-
-        raw_vmin = GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("vmin", DEFAULT_SETTINGS["plots"]["Raw Avg"]["vmin"])
-        raw_vmax = GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("vmax", DEFAULT_SETTINGS["plots"]["Raw Avg"]["vmax"])
-        self.spin_cmin.setValue(_safe_float(raw_vmin, 0.0))
-        self.spin_cmax.setValue(_safe_float(raw_vmax, 0.4))
-
-        for s in [self.spin_xmin, self.spin_xmax, self.spin_ymin, self.spin_ymax, self.spin_cmin, self.spin_cmax]:
+        self.spin_ymax.setValue(self.data["analog"].shape[0])
+        cfg = GLOBAL_SETTINGS["plots"]["Viewer"]
+        self.spin_cmin.setValue(_safe_float(cfg.get("vmin", 0.0)))
+        self.spin_cmax.setValue(_safe_float(cfg.get("vmax", 0.4)))
+        for s in spins:
             s.blockSignals(False)
 
     def _toggle_watch(self, state):
@@ -2713,157 +2825,148 @@ class TOFExplorer(QMainWindow):
         GLOBAL_SETTINGS["ui"]["auto_watch"] = bool(enabled)
         save_settings(GLOBAL_SETTINGS)
         if enabled:
-            self. watch_timer.start()
+            self.watch_timer.start()
         else:
             self.watch_timer.stop()
 
-
     def _poll_folder(self):
-        if not self.folder:
+        if not self.folder or not self.data or (self.loader is not None and self.loader.isRunning()):
             return
-        cur = sorted(glob.glob(os.path.join(self.folder, "TOF*.dat")))
-        
-        # If no files exist, don't do anything
-        if len(cur) == 0:
-            logger.info("Auto-watch: No files in folder, skipping")
+        cur = list_tof_files(self.folder)
+        if not cur:
             return
-        
-        # Convert to sets for faster comparison
-        cur_set = set(cur)
-        last_set = set(self.last_file_list)
+        known = set(self.last_file_list)
+        if known - set(cur):
+            logger.info("Files were removed from the folder; full reload")
+            cache = os.path.join(self.folder, "processed_cache.npz")
+            if os.path.exists(cache):
+                os.remove(cache)
+            self._start_loading(self.folder)
+            return
+        new_files = [f for f in cur if f not in known]
+        if new_files:
+            logger.info(f"New files detected: {len(new_files)}")
+            self._append_new_files(new_files)
 
-        if cur_set != last_set:
-            new_files = list(cur_set - last_set)
-            removed_files = list(last_set - cur_set)
-    
-            if removed_files:
-                logger.info(f"Files removed: {len(removed_files)}; full reload required")
-                self._start_loading(self.folder)
-            elif new_files:
-                # Sort new files numerically for proper order
-                new_files_sorted = sorted(new_files, key=lambda f: self._extract_file_number(f))
-                logger.info(f"New files detected: {len(new_files_sorted)}")
-                logger.info(f"New files: {[os.path.basename(f) for f in new_files_sorted[:5]]}{'...' if len(new_files_sorted) > 5 else ''}")
-                self._append_new_files(new_files_sorted)
-            else:
-                # This shouldn't happen, but just in case
-                logger.warning("File list changed but no new/removed files detected; full reload")
-                self._start_loading(self.folder)
-        else:
-            logger.debug("Auto-watch: No changes detected")
-    
-# Add helper method if not present
     def _extract_file_number(self, filepath):
-        """Extract numeric file index from TOF filename"""
-        base = os.path.basename(filepath)
-        m = re.search(r'(\d+)', base)
-        return int(m.group(1)) if m else 0
-    
+        return file_number(filepath)
+
+    def _subtract_baseline_rows(self, A, C, first_index):
+        """Apply the active baseline subtraction to rows that start at file `first_index`."""
+        bp = self._baseline_params
+        if bp is None:
+            return A, C
+        A, C = A.copy(), C.copy()
+        if bp["file_by_file"]:
+            bA, bC = bp["baseline_analog"], bp["baseline_counting"]
+            for i in range(A.shape[0]):
+                n = first_index + i
+                if n < bA.shape[0]:
+                    A[i] -= bA[n]
+                    C[i] -= bC[n]
+        else:
+            A -= bp["avg_analog"]
+            C -= bp["avg_counting"]
+        return A, C
+
     def _append_new_files(self, new_file_paths):
-        """Incrementally load and append new TOF files to existing data"""
+        """Read new files and append them, in number order, stopping at the first unfinished one."""
         if not self.data:
             self._start_loading(self.folder)
             return
-        
-        try:
-            self.progress_label.setText(f"Loading {len(new_file_paths)} new files...")
-            self.pbar.setValue(10)
-            
-            loader = FastLoader(self. folder)
-            analog_list = []
-            counting_list = []
-            
-            for i, fpath in enumerate(new_file_paths):
-                try:
-                    df = loader._read_tof_like_old(fpath)
-                    if df.shape[1] < 2:
-                        logger.warning(f"{fpath} has fewer than 2 columns — skipping")
-                        continue
-                    analog_list.append(df. iloc[:, 1]. to_numpy())
-                    if df.shape[1] > 2:
-                        counting_list.append(df.iloc[:, 2].to_numpy())
-                    else:
-                        counting_list.append(np.zeros_like(self.data["tof"]))
-                except Exception as e:
-                    logger.warning(f"Failed to parse {fpath}: {e} — skipping")
-                    continue
-                
-                self.pbar.setValue(int(10 + 40 * (i + 1) / len(new_file_paths)))
-            
-            if not analog_list:
-                logger.warning("No valid new files to append")
-                self.progress_label.setText("Idle")
-                self. pbar.setValue(100)
-                return
-            
-            new_analog = np.vstack(analog_list)
-            new_counting = np.vstack(counting_list)
-            
-            self. pbar.setValue(60)
-            
-            self.data["analog"] = np.vstack([self.data["analog"], new_analog])
-            self.data["counting"] = np.vstack([self.data["counting"], new_counting])
-            
-            self.pbar.setValue(80)
-            
-            cache_file = os. path.join(self.folder, "processed_cache.npz")
-            np.savez_compressed(
-                cache_file,
-                tof=self.data["tof"],
-                analog=self.data["analog"],
-                counting=self.data["counting"]
-            )
-            
-            self. pbar.setValue(90)
+        n_tof = np.asarray(self.data["tof"]).size
+        n_have = self.data["analog"].shape[0]
+        expected = file_number(self.last_file_list[-1]) + 1 if self.last_file_list else 0
+        rows_a, rows_c, added, waiting = [], [], [], None
+        for fpath in sorted(new_file_paths, key=file_number):
+            if file_number(fpath) != expected:
+                waiting = (fpath, f"TOF_{expected}.dat is missing")
+                break
+            try:
+                df = read_tof_file(fpath)
+            except Exception as e:
+                waiting = (fpath, f"cannot be read yet ({e})")
+                break
+            if df.shape[0] != n_tof or df.shape[1] < 2:
+                waiting = (fpath, f"has {df.shape[0]} of {n_tof} rows (still being written?)")
+                break
+            rows_a.append(df.iloc[:, 1].to_numpy(dtype=float))
+            rows_c.append(df.iloc[:, 2].to_numpy(dtype=float) if df.shape[1] > 2 else np.zeros(n_tof))
+            added.append(fpath)
+            expected += 1
+        if waiting:
+            logger.info(f"Waiting for {os.path.basename(waiting[0])}: {waiting[1]}; will retry")
+        if not added:
+            return
+        newA, newC = np.vstack(rows_a), np.vstack(rows_c)
+        if self._original_data is not None:
+            self._original_data["analog"] = np.vstack([self._original_data["analog"], newA])
+            self._original_data["counting"] = np.vstack([self._original_data["counting"], newC])
+        subA, subC = self._subtract_baseline_rows(newA, newC, n_have)
+        self.data["analog"] = np.vstack([self.data["analog"], subA])
+        self.data["counting"] = np.vstack([self.data["counting"], subC])
+        # the cache always holds the raw data, never a baseline-subtracted state
+        raw = self._original_data if self._original_data is not None else self.data
+        np.savez_compressed(os.path.join(self.folder, "processed_cache.npz"),
+                            tof=self.data["tof"], analog=raw["analog"], counting=raw["counting"])
+        self.last_file_list = list(self.last_file_list) + added
 
-            self.last_file_list = sorted(self.last_file_list + new_file_paths)
-            
-# Store current ROI before updating
-            old_ymin = self.spin_ymin.value()
-            old_ymax = self.spin_ymax.value()
-            old_xmin = self.spin_xmin.value()
-            old_xmax = self.spin_xmax.value()
+        n_files = self.data["analog"].shape[0]
+        old_ymax = self.spin_ymax.value()
+        self.spin_ymax.blockSignals(True)
+        if old_ymax >= n_have:  # the view showed the newest file: keep following
+            self.spin_ymax.setValue(n_files)
+        self.spin_ymax.blockSignals(False)
+        self.update_plot()
+        self.progress_label.setText(f"{n_files} files (+{len(added)})" +
+                                    (f"; waiting for {os.path.basename(waiting[0])}" if waiting else ""))
+        logger.info(f"Appended {len(added)} new files")
 
-            n_files = self.data["analog"].shape[0]
-            self.spin_ymax.blockSignals(True)
-            self.spin_ymin.blockSignals(True)
-            self.spin_xmin.blockSignals(True)
-            self.spin_xmax.blockSignals(True)
+    # ------------------------------------------------------------- viewing
+    def _view_geometry(self):
+        """Everything that defines the displayed map: axis, columns, rows, sign, Jacobian.
 
-# Update maximum allowed range
-            self.spin_ymax.setMaximum(n_files)
+        Used by the viewer, both peak fits and the PDF export, so they always agree.
+        """
+        tof = np.asarray(self.data["tof"], dtype=float)
+        axis = self._compute_axis(tof)
+        finite = np.isfinite(axis)
+        x0, x1 = sorted((self.spin_xmin.value(), self.spin_xmax.value()))
+        idx_x = np.where(finite & (axis >= x0) & (axis <= x1))[0]
+        if idx_x.size < 2:
+            idx_x = np.where(finite)[0]
+        n_files = self.data["analog"].shape[0]
+        ymin = max(0, int(self.spin_ymin.value()))
+        ymax = min(n_files, int(self.spin_ymax.value()))
+        if ymin >= ymax:
+            return None
+        mode = self.mode_combo.currentIndex()
+        cal = CalibrationConstants()
+        fac = None
+        if self._axis_mode() != "TOF" and cal.JACOBIAN:
+            fac = energy_density_factor(tof[idx_x], cal)
+        return dict(idx_x=idx_x, x=axis[idx_x], ymin=ymin, ymax=ymax, mode=mode,
+                    sign=(-1.0 if mode == 0 else 1.0) * (-1.0 if self.chk_invert.isChecked() else 1.0),
+                    fac=fac, key="analog" if mode == 0 else "counting")
 
-# Restore previous ROI if it's still valid
-            if old_ymax <= n_files:
-    # Old ROI still fits - keep it
-                self.spin_ymin.setValue(old_ymin)
-                self.spin_ymax.setValue(old_ymax)
-                logger.info(f"Maintained ROI: Y={old_ymin}-{old_ymax}")
-            else:
-    # Old ROI exceeds new data - extend to include new files
-                self.spin_ymin.setValue(old_ymin)
-                self.spin_ymax.setValue(n_files)
-                logger.info(f"Extended ROI to include new files: Y={old_ymin}-{n_files}")
+    @staticmethod
+    def _view_data(arr, g, rows=None):
+        rows = slice(g["ymin"], g["ymax"]) if rows is None else rows
+        d = np.asarray(arr)[rows][:, g["idx_x"]] * g["sign"]
+        if g["fac"] is not None:
+            d = d * g["fac"][None, :]
+        return d
 
-# Restore X limits
-            self.spin_xmin.setValue(old_xmin)
-            self.spin_xmax.setValue(old_xmax)
+    def _on_invert_changed(self, *_):
+        GLOBAL_SETTINGS["ui"]["invert_sign"] = self.chk_invert.isChecked()
+        save_settings(GLOBAL_SETTINGS)
+        self.update_plot()
 
-            self.spin_ymax.blockSignals(False)
-            self.spin_ymin.blockSignals(False)
-            self.spin_xmin.blockSignals(False)
-            self.spin_xmax.blockSignals(False)
+    def _sign_note(self):
+        return " (sign inverted)" if self.chk_invert.isChecked() else ""
 
-            self.update_plot()
-            
-            self. pbar.setValue(100)
-            self.progress_label.setText(f"Idle (+{len(new_file_paths)} files)")
-            logger.info(f"Successfully appended {len(new_file_paths)} new files")
-            
-        except Exception as e:
-            logger.exception("Failed to append new files")
-            self.progress_label.setText("Error appending files")
-            QMessageBox.warning(self, "Append Error", f"Failed to append new files: {e}\n\nTry full reload.")
+    def _intensity_unit(self, g):
+        return "per eV" if g["fac"] is not None else ""
 
     def update_plot(self):
         if not self.data or self._updating:
@@ -2871,919 +2974,363 @@ class TOFExplorer(QMainWindow):
         self._updating = True
         try:
             self.pbar.setValue(85)
-            self.progress_label.setText("Rendering viewer...")
-
-            mode = self.mode_combo.currentIndex()
-            intensity = self.data["analog"].copy() if mode == 0 else self.data["counting"].copy()
-            tof = self.data["tof"]
-
-            # old-app sign
-            if mode == 0:  # AVG
-                sign = -1
-            if mode == 1:  # CNT
-                sign = 1
-            intensity = intensity * sign
-
-
-
-            axis = self._compute_axis(tof)
-
-            xmin = _safe_float(self.spin_xmin.value(), float(np.nanmin(axis)))
-            xmax = _safe_float(self.spin_xmax.value(), float(np.nanmax(axis)))
-            xmin, xmax = (xmin, xmax) if xmin <= xmax else (xmax, xmin)
-
-            ymin = int(self.spin_ymin.value())
-            ymax = int(self.spin_ymax.value())
-            ymin = max(0, ymin)
-            ymax = min(intensity.shape[0], ymax)
-
-            if ymin >= ymax:
+            g = self._view_geometry()
+            if g is None:
+                self.progress_label.setText("Y min must be smaller than Y max.")
                 return
-
-            idx_x = np.where((axis >= xmin) & (axis <= xmax))[0]
-            if idx_x.size == 0:
-                # if user limits exclude everything, fall back to full axis
-                idx_x = np.arange(axis.size)
-
-            x_full = axis[idx_x]
-            sliced_data = intensity[ymin:ymax, :][:, idx_x]
-
-            # normalize by max of displayed slice (old behavior)
-            denom = float(np.abs(np.max(sliced_data))) if sliced_data.size else 1.0
-            if denom == 0:
-                denom = 1.0
-            plotted = sliced_data / denom
-
-            # downsample columns (optional performance)
-            if plotted.shape[1] > MAX_DISPLAY_COLS:
-                step = max(1, plotted.shape[1] // MAX_DISPLAY_COLS)
-                plotted = plotted[:, ::step]
-                x_full = x_full[::step]
-
-            y_centers = np.arange(ymin, ymax)
-
-            cmap_name = GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("cmap", "viridis")
-            cmin = _safe_float(GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("vmin", 0.0), 0.0)
-            cmax = _safe_float(GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("vmax", 0.4), 0.4)
-
-            # recreate mesh each time for correctness across axis mode changes
+            view = self._view_data(self.data[g["key"]], g)
+            x = g["x"]
+            y_centers = np.arange(g["ymin"], g["ymax"])
+            xr, shown = reduce_columns(x, view)
+            cfg = GLOBAL_SETTINGS["plots"]["Viewer"]
             self.ax_main.clear()
-            self._current_mesh = self.ax_main.pcolormesh(x_full, y_centers, plotted, cmap=cmap_name, vmin=cmin, vmax=cmax, shading="auto")
-            self.ax_main.set_xlim(float(np.min(x_full)), float(np.max(x_full)))
-            self.ax_main.set_ylim(ymin, ymax)
+            self._current_mesh = self.ax_main.pcolormesh(
+                xr, y_centers, normalise_max_abs(shown), cmap=cfg.get("cmap", "viridis"),
+                vmin=_safe_float(cfg.get("vmin", 0.0)), vmax=_safe_float(cfg.get("vmax", 0.4)), shading="auto")
+            self.ax_main.set_xlim(float(np.min(x)), float(np.max(x)))
+            self.ax_main.set_ylim(g["ymin"], g["ymax"])
 
-            # profiles (old app uses mean on unnormalized? it used mean on Data; we use plotted to match display)
-            # profiles MUST be computed from the same pre-display slice the old app used:
-            #   SumH = mean(Data_slice, axis=0)
-            #   SumV = mean(Data_slice, axis=1)
-            # where Data_slice already includes sign correction + optional row-normalization.
+            # profiles at full resolution, from exactly the data in the map
             self.ax_hprof.clear()
             self.ax_vprof.clear()
             plt.setp(self.ax_hprof.get_xticklabels(), visible=False)
             plt.setp(self.ax_vprof.get_yticklabels(), visible=False)
-
-            # IMPORTANT: if you downsampled plotted/x_full, mirror that for profiles too.
-            # We want profiles aligned with x_full exactly.
-            if plotted.shape[1] != sliced_data.shape[1]:
-                # we downsampled by step; rebuild a matching downsample of sliced_data
-                # (same step logic used above)
-                step = max(1, sliced_data.shape[1] // MAX_DISPLAY_COLS)
-                prof_data = sliced_data[:, ::step]
-            else:
-                prof_data = sliced_data
-
-            # mean across rows -> horizontal profile vs x
-            hprof = np.mean(prof_data, axis=0) if prof_data.size else np.array([])
-            # mean across cols -> vertical profile vs y
-            vprof = np.mean(prof_data, axis=1) if prof_data.size else np.array([])
-
-            if hprof.size and x_full.size == hprof.size:
-                # Plot current data profile
-                self.ax_hprof.plot(x_full, hprof, "k-", lw=0.5, label='Current')
-                
-                # If baseline subtraction is active, show original (red) and baseline (blue)
-                if self._original_data is not None and self._baseline_data is not None:
-                    # Original data profile (use absolute values for display)
-                    orig_intensity = self._original_data["analog"].copy() if mode == 0 else self._original_data["counting"].copy()
-                    orig_intensity = np.abs(orig_intensity)  # Use absolute values
-                    orig_sliced = orig_intensity[ymin:ymax, :][:, idx_x]
-                    if orig_sliced.shape[1] != prof_data.shape[1]:
-                        step = max(1, sliced_data.shape[1] // MAX_DISPLAY_COLS)
-                        orig_prof_data = orig_sliced[:, ::step]
-                    else:
-                        orig_prof_data = orig_sliced
-                    orig_hprof = np.mean(orig_prof_data, axis=0) if orig_prof_data.size else np.array([])
-                    if orig_hprof.size:
-                        self.ax_hprof.plot(x_full, orig_hprof, "r-", lw=0.5, alpha=0.7, label='Original')
-                    
-                    # Baseline profile (use absolute values for display)
-                    base_intensity = self._baseline_data["analog"].copy() if mode == 0 else self._baseline_data["counting"].copy()
-                    base_intensity = np.abs(base_intensity)  # Use absolute values
-                    
-                    # Use baseline ROI if specified, otherwise use current y-limits
-                    if self._baseline_roi is not None:
-                        roi_start = self._baseline_roi["file_start"]
-                        roi_end = self._baseline_roi["file_end"]
-                    else:
-                        roi_start = min(ymin, base_intensity.shape[0]-1)
-                        roi_end = min(ymax, base_intensity.shape[0])
-                    
-                    if base_intensity.shape[0] > 0:
-                        base_sliced = base_intensity[roi_start:roi_end, :][:, idx_x]
-                        if base_sliced.shape[1] != prof_data.shape[1]:
-                            step = max(1, sliced_data.shape[1] // MAX_DISPLAY_COLS)
-                            base_prof_data = base_sliced[:, ::step]
-                        else:
-                            base_prof_data = base_sliced
-                        base_hprof = np.mean(base_prof_data, axis=0) if base_prof_data.size else np.array([])
-                        if base_hprof.size:
-                            self.ax_hprof.plot(x_full, base_hprof, "b-", lw=0.5, alpha=0.7, label='Baseline')
-                    
-                    self.ax_hprof.legend(loc='upper right', fontsize=8)
-                
-                self.ax_hprof.set_xlim(float(np.min(x_full)), float(np.max(x_full)))
-
-            if vprof.size:
-                self.ax_vprof.plot(vprof, y_centers, "k-", lw=0.5)
-                self.ax_vprof.set_ylim(ymin, ymax)
-            xlabel = {"TOF": "TOF (ns)", "KE": "KE (eV)", "BE": "BE (eV)"}[self._axis_mode()]
-            self.ax_main.set_xlabel(xlabel)
+            self.ax_hprof.plot(x, view.mean(axis=0), "k-", lw=0.5, label="Current")
+            if self._baseline_data is not None and self._original_data is not None:
+                orig = self._view_data(self._original_data[g["key"]], g)
+                self.ax_hprof.plot(x, orig.mean(axis=0), "r-", lw=0.5, alpha=0.7, label="Original")
+                base = self._baseline_data[g["key"]]
+                r0, r1 = self._baseline_roi if self._baseline_roi else (g["ymin"], g["ymax"])
+                r0, r1 = max(0, r0), min(base.shape[0], r1)
+                if r1 > r0:
+                    b = self._view_data(base, g, rows=slice(r0, r1))
+                    self.ax_hprof.plot(x, b.mean(axis=0), "b-", lw=0.5, alpha=0.7, label="Baseline")
+                self.ax_hprof.legend(loc="upper right", fontsize=8)
+            self.ax_hprof.set_xlim(float(np.min(x)), float(np.max(x)))
+            self.ax_hprof.set_ylabel(self._intensity_unit(g), fontsize=8)
+            self.ax_vprof.plot(view.mean(axis=1), y_centers, "k-", lw=0.5)
+            self.ax_vprof.set_ylim(g["ymin"], g["ymax"])
+            self.ax_main.set_xlabel({"TOF": "TOF (ns)", "KE": "KE (eV)", "BE": "BE (eV)"}[self._axis_mode()])
             self.ax_main.set_ylabel("File Index")
-
-            # colorbar
-            try:
-                self.ax_cbar.cla()
-                self.cbar = self.figure.colorbar(self._current_mesh, cax=self.ax_cbar)
-            except Exception:
-                pass
-
+            self.ax_cbar.cla()
+            self.cbar = self.figure.colorbar(self._current_mesh, cax=self.ax_cbar)
+            self.cbar.set_label(("norm. " + self._intensity_unit(g)).strip() + self._sign_note(), fontsize=8)
             self.canvas.draw_idle()
             self.pbar.setValue(100)
-            self.progress_label.setText("Idle")
         finally:
             self._updating = False
 
+    # ----------------------------------------------------------- peak fits
     def _toggle_peak_selection(self, checked):
-        """Toggle peak selection mode"""
         self._peak_selection_active = checked
-        if checked:
-            self.btn_enable_peak.setText("Disable Peak Selection")
-            self.progress_label.setText("Peak mode: drag on profile")
-        else:
-            self.btn_enable_peak.setText("Enable Peak Selection")
-            self.progress_label.setText("Idle")
+        self.btn_enable_peak.setText("Disable Peak Selection" if checked else "Enable Peak Selection")
+        self.progress_label.setText("Peak mode: drag on a profile" if checked else "Idle")
 
     def _clear_peak_fits(self):
-        """Clear all peak fits"""
         for line in self._peak_fit_lines:
             try:
                 line.remove()
-            except:
+            except Exception:
                 pass
         self._peak_fit_lines = []
-    
-        if self._peak_fit_text is not None:
-            try:
-                self._peak_fit_text.remove()
-            except:
-                pass
-            self._peak_fit_text = None
-    
         self.peak_result_label.setText("FWHM: ---")
         self.btn_clear_peaks.setEnabled(False)
-        self.canvas.draw_idle()
+        self.update_plot()  # redraw the profiles (and their legends) without the fits
 
     def _on_canvas_click(self, event):
-        """Handle mouse button press for peak selection"""
-        if not self._peak_selection_active or event.button != 1:
+        if not self._peak_selection_active or event.button != 1 or event.xdata is None:
             return
-    
-    # Determine which profile was clicked
         if event.inaxes == self.ax_hprof:
             self._peak_selection_start = event.xdata
             self._peak_current_profile = 'horizontal'
-            logger.info(f"Peak selection started on horizontal profile at x={event.xdata:.2f}")
         elif event.inaxes == self.ax_vprof:
             self._peak_selection_start = event.ydata
             self._peak_current_profile = 'vertical'
-            logger.info(f"Peak selection started on vertical profile at y={event.ydata:.2f}")
 
     def _on_canvas_release(self, event):
-        """Handle mouse button release for peak selection"""
         if not self._peak_selection_active or event.button != 1:
             return
-    
         if self._peak_selection_start is None or self._peak_current_profile is None:
             return
-    
-    # Get end coordinate
-        if self._peak_current_profile == 'horizontal' and event.inaxes == self.ax_hprof:
-            if event.xdata is None:
-                self._peak_selection_start = None
-                self._peak_current_profile = None
-                return
-        
-            x_min = min(self._peak_selection_start, event.xdata)
-            x_max = max(self._peak_selection_start, event.xdata)
-        
-            logger.info(f"Horizontal profile selection: {x_min:.2f} to {x_max:.2f}")
-            self._fit_horizontal_peak(x_min, x_max)
-        
-        elif self._peak_current_profile == 'vertical' and event.inaxes == self.ax_vprof:
-            if event.ydata is None:
-                self._peak_selection_start = None
-                self._peak_current_profile = None
-                return
-        
-            y_min = min(self._peak_selection_start, event.ydata)
-            y_max = max(self._peak_selection_start, event.ydata)
-        
-            logger.info(f"Vertical profile selection: {y_min:.2f} to {y_max:.2f}")
-            self._fit_vertical_peak(y_min, y_max)
-    
-    # Reset selection state
+        if self._peak_current_profile == 'horizontal' and event.inaxes == self.ax_hprof and event.xdata is not None:
+            lo, hi = sorted((self._peak_selection_start, event.xdata))
+            self._fit_horizontal_peak(lo, hi)
+        elif self._peak_current_profile == 'vertical' and event.inaxes == self.ax_vprof and event.ydata is not None:
+            lo, hi = sorted((self._peak_selection_start, event.ydata))
+            self._fit_vertical_peak(lo, hi)
         self._peak_selection_start = None
         self._peak_current_profile = None
 
+    @staticmethod
+    def _gauss_fit(x, y):
+        k = int(np.argmax(y))
+        p0 = [float(np.max(y) - np.min(y)), float(x[k]), float(np.ptp(x)) / 4 or 1.0, float(np.min(y))]
+        popt, pcov = curve_fit(gaussian_profile, x, y, p0=p0, maxfev=5000)
+        return popt, np.sqrt(np.abs(np.diag(pcov)))
+
     def _fit_horizontal_peak(self, x_min, x_max):
-        """Fit Gaussian to horizontal profile (TOF/Energy axis)"""
+        """Gaussian fit to the top profile (the mean over the displayed files)."""
         if not self.data:
             return
-    
-        mode = self.mode_combo.currentIndex()
-        intensity = self.data["analog"].copy() if mode == 0 else self.data["counting"].copy()
-    
-    # Apply sign correction
-        if mode == 0:
-            intensity = -intensity
-        else:
-            intensity = intensity
-    
-    # Get current axis and limits
-        axis = self._compute_axis(self.data["tof"])
-        ymin = int(self.spin_ymin.value())
-        ymax = int(self.spin_ymax.value())
-        ymin = max(0, min(ymin, intensity.shape[0]-1))
-        ymax = min(ymax, intensity.shape[0])
-    
-    # Filter by x range
-        mask = (axis >= x_min) & (axis <= x_max)
-        if not mask.any():
-            QMessageBox.warning(self, "No Data", "No data points in selected region")
+        g = self._view_geometry()
+        if g is None:
             return
-    
-        x_data = axis[mask]
-    
-    # Calculate horizontal profile
-        sliced_data = intensity[ymin:ymax, :][:, mask]
-        y_data = np.mean(sliced_data, axis=0)
-    
-        if len(x_data) < 4:
-            QMessageBox.warning(self, "Insufficient Data", "Select a wider region")
+        mask = (g["x"] >= x_min) & (g["x"] <= x_max)
+        if mask.sum() < 4:
+            QMessageBox.warning(self, "Insufficient Data", "Select a wider region (at least 4 points).")
             return
-    
+        view = self._view_data(self.data[g["key"]], g)
+        x_data, y_data = g["x"][mask], view[:, mask].mean(axis=0)
+        unit = self._axis_unit()
         try:
-        # Initial guess
-            amp_guess = np.max(y_data) - np.min(y_data)
-            center_guess = x_data[np.argmax(y_data)]
-            sigma_guess = (x_max - x_min) / 4
-            offset_guess = np.min(y_data)
-        
-            p0 = [amp_guess, center_guess, sigma_guess, offset_guess]
-        
-        # Fit
-            popt, pcov = curve_fit(gaussian_profile, x_data, y_data, p0=p0, maxfev=5000)
-            amp, center, sigma, offset = popt
-            perr = np.sqrt(np.diag(pcov))
-        
-        # Calculate FWHM
-            fwhm = calculate_fwhm(abs(sigma))
-            fwhm_err = calculate_fwhm(perr[2])
-        
-        # Get axis label
-            axis_mode = self._axis_mode()
-            axis_label = {"TOF": "ns", "KE": "eV", "BE": "eV"}[axis_mode]
-        
-            logger.info(f"Horizontal profile peak fit:")
-            logger.info(f"  Center: {center:.3f} ± {perr[1]:.3f} {axis_label}")
-            logger.info(f"  FWHM: {fwhm:.3f} ± {fwhm_err:.3f} {axis_label}")
-        
-        # Plot fit
-            x_fit = np.linspace(x_min, x_max, 200)
-            y_fit = gaussian_profile(x_fit, *popt)
-            line, = self.ax_hprof.plot(x_fit, y_fit, 'r-', linewidth=2, 
-                                         label=f'FWHM={fwhm:.2f} {axis_label}')
+            (amp, center, sigma, offset), perr = self._gauss_fit(x_data, y_data)
+            fwhm, fwhm_err = calculate_fwhm(abs(sigma)), calculate_fwhm(perr[2])
+            x_fit = np.linspace(x_data.min(), x_data.max(), 200)
+            line, = self.ax_hprof.plot(x_fit, gaussian_profile(x_fit, amp, center, sigma, offset), 'r-',
+                                       linewidth=2, label=f'FWHM={fwhm:.3g} {unit}')
             self._peak_fit_lines.append(line)
             self.ax_hprof.legend(fontsize=8)
-        
-        # Update label
-            self.peak_result_label.setText(
-                f"Horizontal Profile:\n"
-                f"FWHM: {fwhm:.3f} ± {fwhm_err:.3f} {axis_label}\n"
-                f"Center: {center:.3f} {axis_label}\n"
-                f"Amplitude: {amp:.2e}"
-            )
-        
+            self.peak_result_label.setText(f"Top profile:\nFWHM: {fwhm:.4g} ± {fwhm_err:.2g} {unit}\n"
+                                           f"Center: {center:.4g} ± {perr[1]:.2g} {unit}\nAmplitude: {amp:.3e}")
+            logger.info(f"Top profile peak: center {center:.4f} {unit}, FWHM {fwhm:.4f} ± {fwhm_err:.4f} {unit}")
             self.btn_clear_peaks.setEnabled(True)
             self.canvas.draw_idle()
-        
         except Exception as e:
-            logger.exception(f"Horizontal peak fitting failed: {e}")
-            QMessageBox.warning(self, "Fit Failed", f"Could not fit peak:\n{str(e)}")
+            logger.warning(f"Horizontal peak fitting failed: {e}")
+            QMessageBox.warning(self, "Fit Failed", f"Could not fit peak:\n{e}")
 
     def _fit_vertical_peak(self, y_min, y_max):
-        """Fit Gaussian to vertical profile (File Index axis)"""
+        """Gaussian fit to the right profile (the mean over the displayed x range)."""
         if not self.data:
             return
-    
-        mode = self.mode_combo.currentIndex()
-        intensity = self.data["analog"].copy() if mode == 0 else self.data["counting"].copy()
-    
-    # Apply sign correction
-        if mode == 0:
-            intensity = -intensity
-        else:
-            intensity = intensity
-    
-    # Get current limits
-        xmin = _safe_float(self.spin_xmin.value())
-        xmax = _safe_float(self.spin_xmax.value())
-        axis = self._compute_axis(self.data["tof"])
-    
-    # Filter by y range
-        y_min_int = max(0, int(y_min))
-        y_max_int = min(intensity.shape[0], int(y_max))
-    
-        if y_min_int >= y_max_int:
-            QMessageBox.warning(self, "Invalid Range", "Invalid y range")
+        g = self._view_geometry()
+        if g is None:
             return
-    
-    # Filter by x range
-        idx_x = np.where((axis >= xmin) & (axis <= xmax))[0]
-        if idx_x.size == 0:
-            idx_x = np.arange(axis.size)
-    
-    # Calculate vertical profile
-        sliced_data = intensity[y_min_int:y_max_int, :][:, idx_x]
-        x_data = np.mean(sliced_data, axis=1)
-        y_data = np.arange(y_min_int, y_max_int)
-    
-        if len(x_data) < 4:
-            QMessageBox.warning(self, "Insufficient Data", "Select a wider region")
+        a = max(g["ymin"], int(np.ceil(y_min)))
+        b = min(g["ymax"], int(np.floor(y_max)) + 1)
+        if b - a < 4:
+            QMessageBox.warning(self, "Insufficient Data", "Select a wider region (at least 4 files).")
             return
-    
+        view = self._view_data(self.data[g["key"]], g, rows=slice(a, b))
+        prof, files = view.mean(axis=1), np.arange(a, b, dtype=float)
         try:
-        # Initial guess
-            amp_guess = np.max(x_data) - np.min(x_data)
-            center_guess = y_data[np.argmax(x_data)]
-            sigma_guess = (y_max - y_min) / 4
-            offset_guess = np.min(x_data)
-        
-            p0 = [amp_guess, center_guess, sigma_guess, offset_guess]
-        
-        # Fit
-            popt, pcov = curve_fit(gaussian_profile, y_data, x_data, p0=p0, maxfev=5000)
-            amp, center, sigma, offset = popt
-            perr = np.sqrt(np.diag(pcov))
-        
-        # Calculate FWHM
-            fwhm = calculate_fwhm(abs(sigma))
-            fwhm_err = calculate_fwhm(perr[2])
-        
-            logger.info(f"Vertical profile peak fit:")
-            logger.info(f"  Center: {center:.1f} ± {perr[1]:.1f} (file index)")
-            logger.info(f"  FWHM: {fwhm:.1f} ± {fwhm_err:.1f} (file index)")
-        
-        # Plot fit
-            y_fit = np.linspace(y_min, y_max, 200)
-            x_fit = gaussian_profile(y_fit, *popt)
-            line, = self.ax_vprof.plot(x_fit, y_fit, 'r-', linewidth=2,
-                                         label=f'FWHM={fwhm:.1f} files')
+            (amp, center, sigma, offset), perr = self._gauss_fit(files, prof)
+            fwhm, fwhm_err = calculate_fwhm(abs(sigma)), calculate_fwhm(perr[2])
+            y_fit = np.linspace(files.min(), files.max(), 200)
+            line, = self.ax_vprof.plot(gaussian_profile(y_fit, amp, center, sigma, offset), y_fit, 'r-',
+                                       linewidth=2, label=f'FWHM={fwhm:.1f} files')
             self._peak_fit_lines.append(line)
             self.ax_vprof.legend(fontsize=8)
-        
-        # Update label
-            self.peak_result_label.setText(
-                f"Vertical Profile:\n"
-                f"FWHM: {fwhm:.1f} ± {fwhm_err:.1f} files\n"
-                f"Center: {center:.1f} (file index)\n"
-                f"Amplitude: {amp:.2e}"
-            )
-        
+            self.peak_result_label.setText(f"Right profile:\nFWHM: {fwhm:.1f} ± {fwhm_err:.1f} files\n"
+                                           f"Center: {center:.1f} (file index)\nAmplitude: {amp:.3e}")
             self.btn_clear_peaks.setEnabled(True)
             self.canvas.draw_idle()
-        
         except Exception as e:
-            logger.exception(f"Vertical peak fitting failed: {e}")
-            QMessageBox.warning(self, "Fit Failed", f"Could not fit peak:\n{str(e)}")
-
-
-        
+            logger.warning(f"Vertical peak fitting failed: {e}")
+            QMessageBox.warning(self, "Fit Failed", f"Could not fit peak:\n{e}")
 
     def _on_mouse_move(self, event):
-        """Handle mouse motion to display coordinates"""
+        if event.xdata is None or event.ydata is None:
+            self.coord_label.setText("X: --- | Y: ---")
+            return
+        mode = self._axis_mode()
+        xl = f"TOF: {event.xdata:.2f} ns" if mode == "TOF" else f"{mode}: {event.xdata:.3f} eV"
         if event.inaxes == self.ax_main:
-            # Main plot coordinates
-            x_coord = event.xdata
-            y_coord = event.ydata
-            
-            if x_coord is not None and y_coord is not None:
-                # Format based on axis mode
-                axis_mode = self._axis_mode()
-                if axis_mode == "TOF":
-                    x_label = f"TOF: {x_coord:.2f} ns"
-                elif axis_mode == "KE":
-                    x_label = f"KE: {x_coord:.3f} eV"
-                else:  # BE
-                    x_label = f"BE: {x_coord:.3f} eV"
-                
-                self.coord_label.setText(f"{x_label} | File: {int(y_coord)}")
-        
+            self.coord_label.setText(f"{xl} | File: {int(round(event.ydata))}")
         elif event.inaxes == self.ax_hprof:
-            # Horizontal profile coordinates
-            x_coord = event.xdata
-            y_coord = event.ydata
-            
-            if x_coord is not None and y_coord is not None:
-                axis_mode = self._axis_mode()
-                if axis_mode == "TOF":
-                    x_label = f"TOF: {x_coord:.2f} ns"
-                elif axis_mode == "KE":
-                    x_label = f"KE: {x_coord:.3f} eV"
-                else:
-                    x_label = f"BE: {x_coord:.3f} eV"
-                
-                self.coord_label.setText(f"{x_label} | Intensity: {y_coord:.2e}")
-        
+            self.coord_label.setText(f"{xl} | Intensity: {event.ydata:.3e}")
         elif event.inaxes == self.ax_vprof:
-            # Vertical profile coordinates
-            x_coord = event.xdata
-            y_coord = event.ydata
-            
-            if x_coord is not None and y_coord is not None:
-                self.coord_label.setText(f"Intensity: {x_coord:.2e} | File: {int(y_coord)}")
-        
+            self.coord_label.setText(f"Intensity: {event.xdata:.3e} | File: {int(round(event.ydata))}")
         else:
-            # Not on any plot
             self.coord_label.setText("X: --- | Y: ---")
 
+    # ------------------------------------------------------------ analysis
     def open_analysis(self):
         if not self.data:
             QMessageBox.information(self, "No data", "Load a folder first")
             return
-        if self._analysis_window and self._analysis_window.isVisible():
-            self._analysis_window.activateWindow()
-            self._analysis_window.raise_()
+        w = self._analysis_window
+        if w is not None and w.folder == self.folder and w.data is self.data:
+            w.show()
+            w.activateWindow()
+            w.raise_()
             return
+        if w is not None:
+            w.close()  # another folder was loaded since; the old window held the old data
         self._analysis_window = AnalysisWindow(self.folder, self.data, main_window=self)
         self._analysis_window.show()
 
-    def _export_plot_to_pdf(self):
-        if not self.data: 
+    # -------------------------------------------------------------- export
+    def _export_plot_to_pdf(self, filename=None):
+        """The viewer map with axes swapped (file index horizontal), with the same data as on screen."""
+        if not self.data:
             QMessageBox.warning(self, "No Data", "Load data before exporting")
             return
-
-        import matplotlib.pyplot as plt
-        import numpy as np
-        
-        folder_name = os.path.basename(self.folder) if self.folder else "tof_plot"
-        default_filename = f"{folder_name}_viewer-flipped.pdf"
-
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Export Plot as PDF",
-            default_filename,
-            "PDF Files (*.pdf)"
-        )
-        if not filename:
-            return  # User cancelled
-
-    # Repeat the map extraction logic from update_plot
-        mode = self.mode_combo.currentIndex()
-        intensity = self.data["analog"].copy() if mode == 0 else self.data["counting"].copy()
-        tof = self.data["tof"]
-        try:
-            Sign = float(np.sign(intensity[0, np.argmax(np.abs(intensity[0, :]))]))
-            if Sign == 0:
-                Sign = 1.0
-        except Exception:
-            Sign = 1.0
-        intensity *= Sign
-
-        axis = self._compute_axis(tof)
-        xmin = _safe_float(self.spin_xmin.value(), float(np.nanmin(axis)))
-        xmax = _safe_float(self.spin_xmax.value(), float(np.nanmax(axis)))
-        xmin, xmax = (xmin, xmax) if xmin <= xmax else (xmax, xmin)
-        ymin = int(self.spin_ymin.value())
-        ymax = int(self.spin_ymax.value())
-        ymin = max(0, ymin)
-        ymax = min(intensity.shape[0], ymax)
-        if ymin >= ymax:
-            QMessageBox.warning(self, "Invalid limits", "Ymin must be less than Ymax.")
+        if filename is None:
+            folder_name = os.path.basename(self.folder) if self.folder else "tof_plot"
+            filename, _ = QFileDialog.getSaveFileName(self, "Export Plot as PDF",
+                                                      f"{folder_name}_viewer-flipped.pdf", "PDF Files (*.pdf)")
+            if not filename:
+                return
+        g = self._view_geometry()
+        if g is None:
+            QMessageBox.warning(self, "Invalid limits", "Y min must be smaller than Y max.")
             return
+        view = self._view_data(self.data[g["key"]], g)
+        x = g["x"]
+        y_centers = np.arange(g["ymin"], g["ymax"])
+        xr, shown = reduce_columns(x, view)
+        cfg = GLOBAL_SETTINGS["plots"]["Viewer"]
+        axis_label = {"TOF": "TOF (ns)", "KE": "KE (eV)", "BE": "BE (eV)"}[self._axis_mode()]
 
-        idx_x = np.where((axis >= xmin) & (axis <= xmax))[0]
-        if idx_x.size == 0:
-            idx_x = np.arange(axis.size)
-        x_full = axis[idx_x]
-
-        sliced_data = intensity[ymin:ymax, :][:, idx_x]
-        if not sliced_data.size or sliced_data.shape[0] == 0 or sliced_data.shape[1] == 0:
-            QMessageBox.warning(self, "Export Error", "Selected export region is empty.")
-            return
-
-    # --- Profiles: RAW, NOT NORMALIZED! ---
-        hprof = np.mean(sliced_data, axis=0)
-        vprof = np.mean(sliced_data, axis=1)
-
-    # --- Map normalization for display only ---
-        denom = float(np.abs(np.max(sliced_data)))
-        if denom == 0:
-            denom = 1.0
-        plotted = sliced_data / denom
-
-    # --- Downsampling of map and profiles for speed/clarity ---
-        if plotted.shape[1] > MAX_DISPLAY_COLS:
-            step = max(1, plotted.shape[1] // MAX_DISPLAY_COLS)
-            plotted = plotted[:, ::step]
-            x_full = x_full[::step]
-            hprof = hprof[::step]
-        y_centers = np.arange(ymin, ymax)
-
-    # --- Profile alignment for axis flip! ---
-        flipped_data = plotted.T
-        flipped_x = y_centers        # horizontal is file index
-        flipped_y = x_full           # vertical is axis (TOF/KE/BE)
-        flipped_hprof = vprof        # horizontal profile (of new x = file)
-        flipped_vprof = hprof        # vertical profile (of new y = tof/energy)
-
-    # --- NO DATA or AXIS FLIP for counting mode anymore --- 
-
-    # ---- Figure ----
-        fig = plt.figure(figsize=(10, 10))
-        import matplotlib.gridspec as gridspec
-        gs = gridspec.GridSpec(2, 2, width_ratios=[8, 2], height_ratios=[2, 8],
-                           wspace=0.05, hspace=0.05)
+        fig = Figure(figsize=(10, 10))
+        gs = GridSpec(2, 2, figure=fig, width_ratios=[8, 2], height_ratios=[2, 8], wspace=0.05, hspace=0.05)
         ax_hprof = fig.add_subplot(gs[0, 0])
         ax_main = fig.add_subplot(gs[1, 0], sharex=ax_hprof)
         ax_vprof = fig.add_subplot(gs[1, 1], sharey=ax_main)
         ax_cbar = fig.add_subplot(gs[0, 1])
-
-    # --- Main Map ---
-        cmap_name = GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("cmap", "viridis")
-        cmin = _safe_float(GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("vmin", 0.0), 0.0)
-        cmax = _safe_float(GLOBAL_SETTINGS["plots"].get("Raw Avg", {}).get("vmax", 0.4), 0.4)
-        mesh = ax_main.pcolormesh(
-            flipped_x, flipped_y, flipped_data, cmap=cmap_name, vmin=cmin, vmax=cmax, shading="auto")
+        mesh = ax_main.pcolormesh(y_centers, xr, normalise_max_abs(shown).T, cmap=cfg.get("cmap", "viridis"),
+                                  vmin=_safe_float(cfg.get("vmin", 0.0)), vmax=_safe_float(cfg.get("vmax", 0.4)),
+                                  shading="auto")
         ax_main.set_xlabel("File Index")
-        axis_mode = {"TOF": "TOF (ns)", "KE": "KE (eV)", "BE": "BE (eV)"}[self._axis_mode()]
-        ax_main.set_ylabel(axis_mode)
-        ax_main.set_xlim(flipped_x.min(), flipped_x.max())
-        ax_main.set_ylim(flipped_y.max(), flipped_y.min())  # <--- This ensures y runs bottom (min) to top (max)!
-
-    # --- Add ticks with values up to 8 for clarity ---
-        from matplotlib.ticker import MaxNLocator
-        ax_main.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=8))
-        ax_main.yaxis.set_major_locator(MaxNLocator(nbins=8))
-        nx_ticks = np.linspace(flipped_x.min(), flipped_x.max(), num=8, dtype=int)
-        ny_ticks = np.linspace(flipped_y.min(), flipped_y.max(), num=8)
-        ax_main.set_xticks(nx_ticks)
-        ax_main.set_yticks(ny_ticks)
-        ax_main.set_yticklabels([f"{v:.1f}" for v in ny_ticks])
-
-    # --- Horizontal profile (top, uses RAW vprof) ---
-        if len(flipped_hprof) == len(flipped_x):
-            ax_hprof.plot(flipped_x, flipped_hprof, "k-", lw=0.5)
-        ax_hprof.set_xlim(flipped_x.min(), flipped_x.max())
+        ax_main.set_ylabel(axis_label)
+        ax_main.set_xlim(y_centers.min(), y_centers.max())
+        # largest TOF/energy at the bottom (as in the earlier exports)
+        ax_main.set_ylim(np.nanmax(x), np.nanmin(x))
+        ax_hprof.plot(y_centers, view.mean(axis=1), "k-", lw=0.5)
         ax_hprof.tick_params(labelbottom=False)
-
-    # --- Vertical profile (right, uses RAW hprof) ---
-        if len(flipped_vprof) == len(flipped_y):
-            ax_vprof.plot(flipped_vprof, flipped_y, "k-", lw=0.5)
-        ax_vprof.set_ylim(flipped_y.max(), flipped_y.min())
+        ax_vprof.plot(view.mean(axis=0), x, "k-", lw=0.5)
         ax_vprof.tick_params(labelleft=False)
-
-        plt.colorbar(mesh, cax=ax_cbar)
-        ax_cbar.set_ylabel("Normalized Intensity")
-        ax_cbar.yaxis.set_label_position('right')
-        ax_cbar.yaxis.tick_right()
-        fig.suptitle("TOF Map (axes swapped) with matching profiles", fontsize=14)
-
-    # Save to PDF
+        cb = fig.colorbar(mesh, cax=ax_cbar)
+        cb.set_label(("norm. intensity " + self._intensity_unit(g)).strip() + self._sign_note())
+        fig.suptitle("TOF map (axes swapped) with matching profiles", fontsize=14)
         try:
-            fig.savefig(
-                filename,
-                format='pdf',
-                bbox_inches='tight',
-                dpi=300,
-                metadata={
-                    'Title': f'TOF Analysis - {os.path.basename(self.folder)}',
-                    'Author': 'TOF Explorer 2026',
-                    'Subject': 'Time-of-Flight Spectroscopy Data',
-                    'Creator': 'Analysis2026.py'
-                }
-            )
-            plt.close(fig)  # free memory
-            QMessageBox.information(
-                self,
-                "Export Successful",
-                f"Flipped viewer plot saved to:\n{filename}"
-            )
-            logger.info(f"Exported flipped plot to PDF: {filename}")
-
+            fig.savefig(filename, format='pdf', bbox_inches='tight', dpi=300,
+                        metadata={'Title': f'TOF Analysis - {os.path.basename(self.folder)}',
+                                  'Author': 'TOF Explorer 2026', 'Creator': 'Analysis2026.py'})
+            QMessageBox.information(self, "Export Successful", f"Plot saved to:\n{filename}")
+            logger.info(f"Exported plot to PDF: {filename}")
         except Exception as e:
-            plt.close(fig)
-            QMessageBox.critical(
-                self,
-                "Export Failed",
-                f"Failed to export plot:\n{str(e)}"
-            )
             logger.exception("Failed to export plot to PDF")
+            QMessageBox.critical(self, "Export Failed", f"Failed to export plot:\n{e}")
 
-    def _load_baseline(self):
-        """Load baseline data for subtraction"""
-        baseline_folder = QFileDialog.getExistingDirectory(self, "Select Baseline Folder")
+    # ------------------------------------------------------------ baseline
+    def _preserve_original(self):
+        if self._original_data is None:
+            self._original_data = {"analog": self.data["analog"].copy(), "counting": self.data["counting"].copy()}
+
+    def _load_baseline(self, folder=None):
+        baseline_folder = folder or QFileDialog.getExistingDirectory(self, "Select Baseline Folder")
         if not baseline_folder:
             return
-        
-        # Load baseline data
         self.progress_label.setText("Loading baseline...")
         self.pbar.setValue(10)
-        
-        # Create loader
         self._baseline_loader = FastLoader(baseline_folder)
-        
-        def on_baseline_loaded(baseline_data):
-            self.pbar.setValue(50)
-            if "error" in baseline_data:
-                QMessageBox.critical(self, "Error Loading Baseline", baseline_data["error"])
-                self.progress_label.setText("Idle")
-                self.pbar.setValue(0)
-                # Clean up loader
-                if hasattr(self, '_baseline_loader') and self._baseline_loader is not None:
-                    if self._baseline_loader.isRunning():
-                        self._baseline_loader.wait()
-                    self._baseline_loader.deleteLater()
-                    self._baseline_loader = None
-                return
-            
-            # Store baseline data
-            self._baseline_data = baseline_data
-            
-            # Preserve original data if not already preserved
-            if self._original_data is None:
-                self._original_data = {
-                    "analog": self.data["analog"].copy(),
-                    "counting": self.data["counting"].copy(),
-                    "tof": self.data["tof"].copy()
-                }
-                logger.info("Original data preserved for baseline subtraction")
-            
-            # Open baseline window
-            try:
-                self._baseline_window = BaselineWindow(self, baseline_folder, baseline_data)
-                self._baseline_window.show()
-            except Exception as e:
-                logger.exception(f"Failed to create baseline window: {e}")
-                QMessageBox.critical(self, "Error", f"Failed to open baseline window:\n{str(e)}")
-            
-            self.progress_label.setText("Idle")
-            self.pbar.setValue(100)
-            logger.info(f"Baseline loaded from: {baseline_folder}")
-            
-            # Clean up loader
-            if hasattr(self, '_baseline_loader') and self._baseline_loader is not None:
-                if self._baseline_loader.isRunning():
-                    self._baseline_loader.wait()
-                self._baseline_loader.deleteLater()
-                self._baseline_loader = None
-                
-        self._baseline_loader.finished.connect(on_baseline_loaded)
+        self._baseline_loader.finished.connect(lambda d: self._on_baseline_loaded(baseline_folder, d))
         self._baseline_loader.start()
-        
-    
+
+    def _on_baseline_loaded(self, baseline_folder, baseline_data):
+        self.pbar.setValue(100)
+        self.progress_label.setText("Idle")
+        if "error" in baseline_data:
+            QMessageBox.critical(self, "Error Loading Baseline", baseline_data["error"])
+            return
+        tof_d, tof_b = np.asarray(self.data["tof"], float), np.asarray(baseline_data["tof"], float)
+        if tof_b.size != tof_d.size:
+            QMessageBox.critical(self, "Baseline not usable",
+                                 f"The baseline has {tof_b.size} TOF samples per file, the data {tof_d.size}. "
+                                 "A baseline must be recorded with the same TOF settings.")
+            return
+        dev = float(np.nanmax(np.abs(tof_b - tof_d)))
+        if dev > 1e-6:
+            QMessageBox.warning(self, "Baseline TOF axis differs",
+                                f"The TOF axes differ by up to {dev:.3g} ns. The subtraction is done "
+                                "sample by sample, so check that this is intended.")
+        if self._baseline_params is not None:
+            self._reset_baseline()  # one baseline at a time
+        self._baseline_data = baseline_data
+        try:
+            self._baseline_window = BaselineWindow(self, baseline_folder, baseline_data)
+            self._baseline_window.show()
+        except Exception as e:
+            logger.exception("Failed to create baseline window")
+            QMessageBox.critical(self, "Error", f"Failed to open baseline window:\n{e}")
+
+    def show_baseline_profiles(self, baseline_data, file_start, file_end):
+        """Overlay original (red) and baseline (blue) profiles without changing the data."""
+        self._baseline_data = baseline_data
+        self._baseline_roi = (int(file_start), int(file_end))
+        self._preserve_original()
+        self.update_plot()
+
     def _apply_baseline_subtraction(self, params):
-        """Apply baseline subtraction with given parameters - memory efficient"""
-        if self._original_data is None:
-            logger.error("Original data not available for subtraction")
-            return
+        """Subtract the baseline from the original data. Returns True on success."""
+        bd = params["baseline_data"]
+        bA, bC = np.asarray(bd["analog"], float), np.asarray(bd["counting"], float)
+        if bA.shape[1] != self.data["analog"].shape[1]:
+            QMessageBox.critical(self, "Baseline not usable", "The baseline has a different number of TOF samples.")
+            return False
+        fs, fe = int(params["file_start"]), int(params["file_end"])
+        fe = min(fe, bA.shape[0])
+        if fe <= fs:
+            QMessageBox.warning(self, "Invalid ROI", "The ROI contains no baseline file.")
+            return False
+        self._preserve_original()
+        bp = {"file_by_file": bool(params["file_by_file"]), "baseline_analog": bA, "baseline_counting": bC,
+              "file_start": fs, "file_end": fe}
+        if not bp["file_by_file"]:
+            bp["avg_analog"] = bA[fs:fe].mean(axis=0)
+            bp["avg_counting"] = bC[fs:fe].mean(axis=0)
+        self._baseline_params = bp
+        self._baseline_data = bd
+        self._baseline_roi = (fs, fe)
+        A, C = self._subtract_baseline_rows(self._original_data["analog"], self._original_data["counting"], 0)
+        self.data["analog"], self.data["counting"] = A, C
+        self.btn_reset_baseline.setEnabled(True)
+        how = "file by file" if bp["file_by_file"] else f"mean of baseline files {fs}-{fe - 1}"
+        self.progress_label.setText(f"Baseline subtracted ({how}).")
+        logger.info(f"Baseline subtracted ({how})")
+        self.update_plot()
+        return True
 
-        baseline_data = params["baseline_data"]
-        file_start = params["file_start"]
-        file_end = params["file_end"]
-        file_by_file = params["file_by_file"]
-
-        # Make local copies of baseline arrays
-        baseline_analog = baseline_data["analog"]
-        baseline_counting = baseline_data["counting"]
-
-        # Start from unmodified original data
-        self.data["analog"] = self._original_data["analog"].copy()
-        self.data["counting"] = self._original_data["counting"].copy()
-
-        try:
-            if file_by_file:
-                # File-by-file subtraction - in-place, memory efficient
-                max_files = min(baseline_analog.shape[0], self.data["analog"].shape[0])
-                actual_end = min(file_end, max_files)
-                
-                logger.info(f"Applying file-by-file subtraction: files {file_start}-{actual_end}")
-                
-                # Process in chunks to avoid memory spikes
-                chunk_size = 100
-                for chunk_start in range(file_start, actual_end, chunk_size):
-                    chunk_end = min(chunk_start + chunk_size, actual_end)
-                    
-                    # In-place subtraction for this chunk
-                    self.data["analog"][chunk_start:chunk_end, :] -= baseline_analog[chunk_start:chunk_end, :]
-                    self.data["counting"][chunk_start:chunk_end, :] -= baseline_counting[chunk_start:chunk_end, :]
-                    
-                    # Log progress for large datasets
-                    if (chunk_end - file_start) % 500 == 0:
-                        logger.info(f"  Processed {chunk_end - file_start} files...")
-
-                logger.info(f"File-by-file subtraction complete")
-                
-            else:
-                # Total average mode - compute baseline average
-                logger.info(f"Computing baseline average from files {file_start}-{file_end}")
-                
-                # Compute average in chunks to reduce memory usage
-                n_tof = baseline_analog.shape[1]
-                baseline_avg_analog = np.zeros(n_tof, dtype=np.float64)
-                baseline_avg_counting = np.zeros(n_tof, dtype=np.float64)
-                
-                n_files = file_end - file_start
-                for i in range(file_start, file_end):
-                    baseline_avg_analog += baseline_analog[i, :] / n_files
-                    baseline_avg_counting += baseline_counting[i, :] / n_files
-                
-                logger.info("Applying averaged baseline subtraction to all files")
-                
-                # Subtract in chunks to avoid memory spike
-                chunk_size = 200
-                n_main_files = self.data["analog"].shape[0]
-                
-                for chunk_start in range(0, n_main_files, chunk_size):
-                    chunk_end = min(chunk_start + chunk_size, n_main_files)
-                    
-                    # In-place subtraction
-                    self.data["analog"][chunk_start:chunk_end, :] -= baseline_avg_analog[np.newaxis, :]
-                    self.data["counting"][chunk_start:chunk_end, :] -= baseline_avg_counting[np.newaxis, :]
-                    
-                    # Log progress
-                    if chunk_end % 1000 == 0:
-                        logger.info(f"  Processed {chunk_end}/{n_main_files} files...")
-
-                logger.info(f"Averaged baseline subtraction complete")
-
-            # Enable reset button
-            self.btn_reset_baseline.setEnabled(True)
-            
-            # Force garbage collection before plotting
-            import gc
-            gc.collect()
-            
-            # Update plot
-            logger.info("Updating display...")
-            self.update_plot()
-            logger.info("Baseline subtraction successfully applied")
-
-        except MemoryError as me:
-            logger.error(f"Out of memory during subtraction: {me}")
-            # Try to recover
-            try:
-                self.data["analog"] = self._original_data["analog"].copy()
-                self.data["counting"] = self._original_data["counting"].copy()
-                logger.info("Restored original data after memory error")
-            except:
-                pass
-            
-        except Exception as e:
-            logger.exception(f"Baseline subtraction failed: {e}")
-            # Try to recover
-            try:
-                self.data["analog"] = self._original_data["analog"].copy()
-                self.data["counting"] = self._original_data["counting"].copy()
-                logger.info("Restored original data after error")
-            except:
-                pass   
- 
-    
     def _reset_baseline(self):
-        """Reset to original data (before baseline subtraction) - memory efficient"""
-        if self._original_data is None:
-            logger.info("No baseline to reset")
-            return
-        
-        try:
-            logger.info("Resetting to original data...")
-            
-            # Copy back in chunks to avoid memory spike
-            chunk_size = 200
-            n_files = self._original_data["analog"].shape[0]
-            
-            for chunk_start in range(0, n_files, chunk_size):
-                chunk_end = min(chunk_start + chunk_size, n_files)
-                
-                # Copy chunk by chunk
-                self.data["analog"][chunk_start:chunk_end, :] = self._original_data["analog"][chunk_start:chunk_end, :].copy()
-                self.data["counting"][chunk_start:chunk_end, :] = self._original_data["counting"][chunk_start:chunk_end, :].copy()
-                
-                # Log progress for large datasets
-                if chunk_end % 1000 == 0:
-                    logger.info(f"  Restored {chunk_end}/{n_files} files...")
-            
-            logger.info("Original data restored")
-            
-            # Clear baseline references
-            self._baseline_data = None
-            self._original_data = None
-            self._baseline_roi = None
-            
-            # Clean up loader if exists
-            if hasattr(self, '_baseline_loader') and self._baseline_loader is not None:
-                if self._baseline_loader.isRunning():
-                    self._baseline_loader.wait()
-                self._baseline_loader.deleteLater()
-                self._baseline_loader = None
-            
-            # Disable reset button
-            self.btn_reset_baseline.setEnabled(False)
-            
-            # Close baseline window if open
-            if self._baseline_window is not None:
-                self._baseline_window.close()
-                self._baseline_window = None
-            
-            # Force garbage collection
-            import gc
-            gc.collect()
-            
-            # Update display
-            logger.info("Updating display after reset...")
+        """Back to the raw data; overlays and the baseline window are removed."""
+        if self._original_data is not None:
+            self.data["analog"] = self._original_data["analog"].copy()
+            self.data["counting"] = self._original_data["counting"].copy()
+        win = self._baseline_window
+        self._baseline_window = None
+        self._clear_baseline_state()
+        if win is not None:
+            win.close()
+        if self.data:
             self.update_plot()
-            
-            logger.info("Baseline subtraction reset complete")
-            
-        except MemoryError as me:
-            logger.error(f"Out of memory during reset: {me}")
-            # At this point data might be corrupted, warn user
-            self.progress_label.setText("Memory error - restart recommended")
-            
-        except Exception as e:
-            logger.exception(f"Reset failed: {e}")
-            self.progress_label.setText("Reset failed - see console")
+        self.progress_label.setText("Baseline removed; showing the original data.")
 
-    
     def closeEvent(self, event):
-        # Clean up baseline loader if running
-        if hasattr(self, '_baseline_loader') and self._baseline_loader is not None:
-            if self._baseline_loader.isRunning():
-                self._baseline_loader.wait()
-            self._baseline_loader.deleteLater()
-        
-        # Clean up main loader if running
-        if hasattr(self, 'loader') and self.loader is not None:
-            if self.loader.isRunning():
-                self.loader.wait()
-            self.loader.deleteLater()
-        
+        self.watch_timer.stop()
+        for th in (self._baseline_loader, self.loader):
+            if th is not None and th.isRunning():
+                th.wait()
+        if self._analysis_window is not None:
+            self._analysis_window.close()
         reply = QMessageBox.question(
-            self,
-            "Delete Configuration and Cache?",
+            self, "Delete Configuration and Cache?",
             "Do you want to delete the saved configuration file and cache?\n\n"
-            f"Config: {CONFIG_PATH}\n"
-            f"Cache: processed_cache.npz files in data folders",
-            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
-            QMessageBox.No,
-        )
+            f"Config: {CONFIG_PATH}\nCache: processed_cache.npz files in data folders",
+            QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No)
         if reply == QMessageBox.Cancel:
             event.ignore()
             return
-        elif reply == QMessageBox.Yes:
+        if reply == QMessageBox.Yes:
             try:
-                # Delete config file
                 if os.path.exists(CONFIG_PATH):
                     os.remove(CONFIG_PATH)
-                    logger.info(f"Configuration file deleted: {CONFIG_PATH}")
-                
-                # Delete cache file from current folder
-                if self.folder:
-                    cache_file = os.path.join(self.folder, "processed_cache.npz")
-                    if os.path.exists(cache_file):
-                        os.remove(cache_file)
-                        logger.info(f"Cache file deleted: {cache_file}")
-                
-                # Delete baseline cache if exists
-                if hasattr(self, '_baseline_data') and self._baseline_data:
-                    baseline_folder = self._baseline_data.get("folder")
-                    if baseline_folder:
-                        baseline_cache = os.path.join(baseline_folder, "processed_cache.npz")
-                        if os.path.exists(baseline_cache):
-                            os.remove(baseline_cache)
-                            logger.info(f"Baseline cache deleted: {baseline_cache}")
-                            
+                for folder in (self.folder, (self._baseline_data or {}).get("folder")):
+                    if folder:
+                        cache = os.path.join(folder, "processed_cache.npz")
+                        if os.path.exists(cache):
+                            os.remove(cache)
             except Exception as e:
                 logger.exception(f"Error during cleanup: {e}")
                 QMessageBox.warning(self, "Deletion Failed", str(e))
