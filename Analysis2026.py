@@ -5,6 +5,8 @@ import glob
 import json
 import logging
 import re
+import threading
+import time
 import warnings
 import numpy as np
 import pandas as pd
@@ -64,7 +66,7 @@ DEFAULT_SETTINGS = {
     },
     "analysis": {
         "file_start": 0,
-        "file_stop": 100000,
+        "file_stop": -1,           # -1: up to the newest file
         "scans": "all",
         "directions": "both",
         "model": "two_exp",
@@ -81,7 +83,7 @@ DEFAULT_SETTINGS = {
             "enabled": True,
             "channel": "AVG",
             "file_start": 0,
-            "file_end": 100000,
+            "file_end": -1,
             "tof_min_ns": 100.0,
             "tof_max_ns": 500.0
         },
@@ -212,15 +214,40 @@ def energy_density_factor(tof_ns, calibration: CalibrationConstants):
 
 
 def read_log(folder_path):
-    """log.dat as an (n, 3) array [step, lab time (s), stage (mm)], or None."""
+    """log.dat as an (n, 3) array [step, lab time (s), stage (mm)], or None.
+
+    During an acquisition the last line can be half written: a last line without its newline,
+    and any line that is not at least three numbers, is skipped instead of making the whole
+    log unreadable (which used to switch the analysis to 'no log.dat, no folding')."""
     log_path = os.path.join(folder_path, "log.dat")
     if not os.path.exists(log_path):
         return None
     try:
-        return np.atleast_2d(np.loadtxt(log_path, usecols=(0, 1, 2)))
-    except Exception as e:
+        with open(log_path) as f:
+            text = f.read()
+    except OSError as e:
         logger.warning(f"Could not read {log_path}: {e}")
         return None
+    lines = text.split("\n")
+    if not text.endswith("\n"):
+        lines = lines[:-1]  # still being written
+    rows, skipped = [], 0
+    for line in lines:
+        parts = line.split("#", 1)[0].split()
+        if not parts:
+            continue
+        try:
+            vals = [float(v) for v in parts[:3]]
+        except ValueError:
+            skipped += 1
+            continue
+        if len(vals) < 3:
+            skipped += 1
+            continue
+        rows.append(vals)
+    if skipped:
+        logger.info(f"{log_path}: {skipped} incomplete line(s) skipped")
+    return np.array(rows) if rows else None
 
 
 def delays_from_log(LOG, l0_mm):
@@ -246,9 +273,93 @@ def load_log_file(folder_path, l0_mm=None):
 
 
 def read_tof_file(fpath):
-    """TOF_<n>.dat -> DataFrame. Any run of spaces/tabs separates columns (like np.loadtxt)."""
+    """TOF_<n>.dat -> DataFrame. Any run of spaces/tabs separates columns (like np.loadtxt).
+
+    A line cut in the middle (file still being written) gives empty cells: that raises
+    ValueError, so the file is retried at the next update instead of entering as NaN."""
     # round_trip: the same numbers as np.loadtxt, to the last digit (files written with %.18e)
-    return pd.read_csv(fpath, comment="#", sep=r"\s+", header=None, float_precision="round_trip")
+    df = pd.read_csv(fpath, comment="#", sep=r"\s+", header=None, float_precision="round_trip")
+    if df.isna().values.any():
+        raise ValueError("has an incomplete line (still being written?)")
+    return df
+
+
+def companion_files(tof_path):
+    """Files written for one step (here only the TOF file)."""
+    return [tof_path]
+
+
+def chopper_signature(fpath, ncols):
+    """Why a TOF file looks like chopper data (pump on/off columns), or None."""
+    try:
+        with open(fpath) as f:
+            head = f.readline() + f.readline()
+    except OSError:
+        return None
+    if "Npumpon" in head or "per shot" in head:
+        return "its header lists pump-on and pump-off shots"
+    if ncols >= 5:
+        return f"it has {ncols} columns (time, CNT on, CNT off, AVG on, AVG off)"
+    return None
+
+
+def save_npz_atomic(path, **arrays):
+    """Write to a temporary file and rename it, so a crash never leaves a broken cache behind."""
+    tmp = path + ".tmp.npz"
+    np.savez_compressed(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+class CacheWriter:
+    """Saves the cache in a background thread, so a live update does not freeze the window.
+
+    Requests that arrive while a save is running are merged: only the newest state is written.
+    The arrays are never changed in place by the app (appends and subtractions make new arrays),
+    so they can be handed over without copying."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending = None
+        self._thread = None
+
+    def save(self, path, arrays):
+        with self._lock:
+            self._pending = (path, arrays)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _run(self):
+        while True:
+            with self._lock:
+                job, self._pending = self._pending, None
+                if job is None:
+                    self._thread = None
+                    return
+            try:
+                save_npz_atomic(job[0], **job[1])
+            except Exception as e:
+                logger.warning(f"Cache not saved: {e}")
+
+    def wait(self, timeout=60.0):
+        t = self._thread
+        if t is not None:
+            t.join(timeout)
+
+
+SETTLE_S = 2.0  # a newest file changed less than this ago may still be being written
+
+
+def file_settled(path, newest):
+    """True unless `path` is the newest file and was modified less than SETTLE_S ago.
+
+    Files before the newest one are complete, because the acquisition writes them in order."""
+    if not newest or not os.path.exists(path):
+        return True
+    try:
+        return time.time() - os.path.getmtime(path) >= SETTLE_S
+    except OSError:
+        return False
 
 
 def reduce_columns(x, M, max_cols=None):
@@ -323,6 +434,9 @@ class FastLoader(QThread):
                 if file_number(fpath) != first_no + i:
                     stopped_at = (fpath, f"TOF_{first_no + i}.dat is missing (file numbers must be consecutive)")
                     break
+                if not all(file_settled(p, i == len(files) - 1) for p in companion_files(fpath)):
+                    stopped_at = (fpath, "was written less than 2 s ago (still being written?)")
+                    break
                 try:
                     df = read_tof_file(fpath)
                 except Exception as e:
@@ -332,6 +446,10 @@ class FastLoader(QThread):
                     stopped_at = (fpath, "has fewer than 2 columns")
                     break
                 if tof_axis is None:
+                    why = chopper_signature(fpath, df.shape[1])
+                    if why:
+                        raise RuntimeError(f"{os.path.basename(fpath)} looks like chopper data: {why}. "
+                                           "Open this folder with Analysis2026_chopper.py.")
                     tof_axis = df.iloc[:, 0].to_numpy(dtype=float)
                 elif df.shape[0] != tof_axis.size:
                     stopped_at = (fpath, f"has {df.shape[0]} rows instead of {tof_axis.size} (still being written?)")
@@ -349,7 +467,7 @@ class FastLoader(QThread):
 
             analog_arr = np.vstack(analog_list)
             counting_arr = np.vstack(counting_list)
-            np.savez_compressed(cache_file, tof=tof_axis, analog=analog_arr, counting=counting_arr)
+            save_npz_atomic(cache_file, tof=tof_axis, analog=analog_arr, counting=counting_arr)
             self.progress.emit(90)
             self.finished.emit({"tof": tof_axis, "analog": analog_arr, "counting": counting_arr,
                                 "folder": self.folder_path, "cached": False, "first_file_number": first_no,
@@ -853,7 +971,9 @@ class AnalysisWorker(QThread):
             layout = scan_layout(LOG, off, n_files, l0)
             layout_info = describe_layout(layout)
             if layout["n_valid"] < n_files:
-                notes.append(f"{n_files - layout['n_valid']} files have no line in log.dat and are not used")
+                k = n_files - layout["n_valid"]
+                notes.append(f"{k} file{'s have' if k != 1 else ' has'} no line in log.dat yet and "
+                             f"{'are' if k != 1 else 'is'} not used")
             scan_ids, sel, scan_notes = select_files(layout, n_start, n_stop, P.get("scans", "all"), directions)
             notes += scan_notes
             t_fs, fAVG, counts, n_sweeps = fold_by_position(AVG, layout, sel)
@@ -1612,6 +1732,12 @@ class AnalysisWindow(QMainWindow):
         self.btn_refit.clicked.connect(self.refit_only)
         self.btn_refit.setEnabled(False)
         g.addWidget(self.btn_refit)
+        self.btn_rerun = QPushButton("Run again (same settings)")
+        self.btn_rerun.setToolTip("Repeats the last analysis without the wizard. If it went up to the newest\n"
+                                  "file, it now includes the files that arrived since (live acquisition).")
+        self.btn_rerun.clicked.connect(self.rerun)
+        self.btn_rerun.setEnabled(False)
+        g.addWidget(self.btn_rerun)
         self.btn_export_csv = QPushButton("Export fit to CSV")
         self.btn_export_csv.clicked.connect(self._export_fit_to_csv)
         self.btn_export_csv.setEnabled(False)
@@ -1807,13 +1933,18 @@ class AnalysisWindow(QMainWindow):
         self.canvas.draw_idle()
 
     # -------------------------------------------------------------- running
+    def _n_files(self):
+        d = self.data
+        return int(d["sets"]["tot"]["analog"].shape[0] if "sets" in d else d["analog"].shape[0])
+
     def _defaults(self):
         an = GLOBAL_SETTINGS["analysis"]
         n_files = int(self.data["analog"].shape[0])
         return {
             "l0_mm": _safe_float(GLOBAL_SETTINGS["fit"].get("t0_fixed_mm", 142.378)),
             "n_start": int(an.get("file_start", 0)),
-            "n_stop": min(int(an.get("file_stop", n_files)), n_files),
+            # -1 (or any value past the end) means "up to the newest file"
+            "n_stop": n_files if int(an.get("file_stop", -1)) < 0 else min(int(an.get("file_stop")), n_files),
             "scans": str(an.get("scans", "all")),
             "directions": an.get("directions", "both") if an.get("directions") in DIRECTIONS else "both",
             "model": an.get("model", "two_exp") if an.get("model") in FIT_MODELS else "two_exp",
@@ -1826,7 +1957,8 @@ class AnalysisWindow(QMainWindow):
             "fft": bool(an["fft"].get("enabled", True)),
             "fft_channel": an["fft"].get("channel", "AVG"),
             "fft_file_start": int(an["fft"].get("file_start", 0)),
-            "fft_file_end": int(an["fft"].get("file_end", n_files)),
+            "fft_file_end": (n_files if int(an["fft"].get("file_end", -1)) < 0
+                             else min(int(an["fft"].get("file_end")), n_files)),
             "fft_tof_min": _safe_float(an["fft"].get("tof_min_ns", 100.0)),
             "fft_tof_max": _safe_float(an["fft"].get("tof_max_ns", 500.0)),
         }
@@ -1835,7 +1967,8 @@ class AnalysisWindow(QMainWindow):
         an = GLOBAL_SETTINGS["analysis"]
         GLOBAL_SETTINGS["fit"]["t0_fixed_mm"] = p["l0_mm"]
         an["file_start"] = p["n_start"]
-        an["file_stop"] = p["n_stop"]
+        n_files = self._n_files()
+        an["file_stop"] = -1 if p["n_stop"] >= n_files else p["n_stop"]  # -1: follow the newest file
         an["scans"] = p["scans"]
         an["directions"] = p.get("directions", "both")
         an["model"] = p["model"]
@@ -1843,7 +1976,8 @@ class AnalysisWindow(QMainWindow):
         an["edge_detection"].update(tof_min_ns=p["edge_tof_min"], tof_max_ns=p["edge_tof_max"], level=p["edge_level"])
         an["fitting"].update(tof_min_ns=p["fit_tof_min"], tof_max_ns=p["fit_tof_max"])
         an["fft"].update(enabled=p["fft"], channel=p["fft_channel"], file_start=p["fft_file_start"],
-                         file_end=p["fft_file_end"], tof_min_ns=p["fft_tof_min"], tof_max_ns=p["fft_tof_max"])
+                         file_end=-1 if p["fft_file_end"] >= n_files else p["fft_file_end"],
+                         tof_min_ns=p["fft_tof_min"], tof_max_ns=p["fft_tof_max"])
         save_settings(GLOBAL_SETTINGS)
 
     def run_analysis(self):
@@ -1868,6 +2002,8 @@ class AnalysisWindow(QMainWindow):
         self.status.setText("Running analysis...")
         self.btn_run.setEnabled(False)
         self.btn_refit.setEnabled(False)
+        self.btn_rerun.setEnabled(False)
+        self._n_files_at_start = self._n_files()
         self._analysis_worker = AnalysisWorker(self.folder, self.data, p)
         self._analysis_worker.progress.connect(lambda v: self.status.setText(f"Analysis: {v}%"))
         self._analysis_worker.finished.connect(self._on_analysis_finished)
@@ -1880,8 +2016,12 @@ class AnalysisWindow(QMainWindow):
                          f"{result['n_sweeps']} sweeps) onto {result['Npts']} delays.")
         if result["sc_applied"]:
             if result["sc_ok"]:
-                a, b, c = result["sc_params"]
-                parts.append(f"Space charge: a={a:.2f}, b={b:.0f} fs, c={c:.1f} samples.")
+                # report what the correction does; a and b alone are meaningless when there is no shift
+                sh = (result["edge_fit"][0] - result["edge_fit"]).astype(int)
+                if not np.any(sh):
+                    parts.append("Space charge: no shift found, the correction changes nothing.")
+                else:
+                    parts.append(f"Space charge: rows shifted by {sh.min():+d} to {sh.max():+d} samples.")
             else:
                 parts.append("Space charge: edge fit failed, not corrected.")
         else:
@@ -1900,8 +2040,14 @@ class AnalysisWindow(QMainWindow):
             l0_new = p["l0_mm"] + t0 * 1e-15 * PhysicalConstants.SPEED_OF_LIGHT / 2 * 1e3
             rows.append(f"&nbsp;&nbsp;fitted t0 = {t0:.1f} fs → l0 for t0 = 0: {l0_new:.4f} mm")
         if p["sc_correction"]:
+            shift = ""
+            if result.get("sc_ok"):
+                sh = (result["edge_fit"][0] - result["edge_fit"]).astype(int)
+                shift = f", shift {sh.min():+d} to {sh.max():+d} samples" if np.any(sh) else ", no shift found"
+            elif result.get("sc_ok") is False:
+                shift = ", edge fit failed (not corrected)"
             rows.append(f"<b>Space charge</b> {p['edge_tof_min']:.1f}–{p['edge_tof_max']:.1f} ns, "
-                        f"level {p['edge_level']:.4g}")
+                        f"level {p['edge_level']:.4g}{shift}")
         else:
             rows.append("<b>Space charge</b> off")
         s1, s2 = result["fit_window"]
@@ -1920,11 +2066,13 @@ class AnalysisWindow(QMainWindow):
 
     def _on_analysis_finished(self, result):
         self.btn_run.setEnabled(True)
+        self.btn_rerun.setEnabled(self._last_analysis is not None or "error" not in result)
         if "error" in result:
             self.status.setText(f"Error: {result['error']}")
             QMessageBox.critical(self, "Analysis Error", result["error"])
             return
         result["params"] = dict(self._analysis_worker.params) if self._analysis_worker else {}
+        result["n_files_at_run"] = getattr(self, "_n_files_at_start", self._n_files())
         self._last_analysis = result
         self.btn_refit.setEnabled(True)
         self.btn_export_csv.setEnabled(bool(result.get("fit_success")))
@@ -1932,6 +2080,32 @@ class AnalysisWindow(QMainWindow):
         self.status.setText(self._status_text(result))
         self._update_summary(result)
         self._redraw()
+
+    def rerun(self):
+        """The last analysis again; a range that ended at the newest file now ends at the new newest file."""
+        r = self._last_analysis
+        if not r:
+            return
+        p = dict(r["params"])
+        p.pop("baseline_note", None)
+        n_then, n_now = r.get("n_files_at_run", 0), self._n_files()
+        if p.get("n_stop", 0) >= n_then:
+            p["n_stop"] = n_now
+        if p.get("fft_file_end", 0) >= n_then:
+            p["fft_file_end"] = n_now
+        self.start_analysis(p)
+
+    def data_changed(self, reason=None):
+        """Called by the main window when its data change; marks the shown analysis as out of date."""
+        r = self._last_analysis
+        if r is None:
+            return
+        if reason is None:
+            k = self._n_files() - r.get("n_files_at_run", self._n_files())
+            if k <= 0:
+                return
+            reason = f"{k} new file{'s' if k != 1 else ''} since this analysis"
+        self.status.setText(f"OUT OF DATE: {reason}. Press 'Run again' to update. | " + self._status_text(r))
 
     def refit_only(self):
         """Ask for the dynamics window and model in a pop-up, then refit."""
@@ -2465,8 +2639,10 @@ class TOFExplorer(QMainWindow):
         self._peak_selection_active = False
         self._peak_selection_start = None
         self._peak_fit_lines = []
+        self._peak_fits = []      # (side, a, b, label, context): redrawn after every update
         self._peak_current_profile = None
 
+        self._cache_writer = CacheWriter()
         self.watch_timer = QTimer(self)
         self.watch_timer.setInterval(30_000)
         self.watch_timer.timeout.connect(self._poll_folder)
@@ -2592,6 +2768,12 @@ class TOFExplorer(QMainWindow):
                                         ("Color min:", self.spin_cmin), ("Color max:", self.spin_cmax)]):
             lg.addWidget(QLabel(lab), row, 0)
             lg.addWidget(s, row, 1)
+        self.chk_follow = QCheckBox("Show new files as they arrive")
+        self.chk_follow.setToolTip("While ticked, Y max moves to the newest file whenever the auto-watch adds files.\n"
+                                   "Ticked when you set Y max to the last file, unticked when you set it lower.")
+        self.chk_follow.setChecked(True)
+        self.chk_follow.stateChanged.connect(self._on_follow_changed)
+        lg.addWidget(self.chk_follow, 6, 0, 1, 2)
         limits.setLayout(lg)
         v.addWidget(limits)
 
@@ -2734,8 +2916,24 @@ class TOFExplorer(QMainWindow):
         else:
             self.update_plot()
 
+    def _n_loaded(self):
+        d = self.data
+        return int(d["sets"]["tot"]["analog"].shape[0] if "sets" in d else d["analog"].shape[0])
+
     def _apply_limits(self):
+        if self.data:
+            # Y max at (or past) the last file means: keep showing new files
+            self.chk_follow.blockSignals(True)
+            self.chk_follow.setChecked(self.spin_ymax.value() >= self._n_loaded())
+            self.chk_follow.blockSignals(False)
         if not self._updating:
+            self.update_plot()
+
+    def _on_follow_changed(self, *_):
+        if self.chk_follow.isChecked() and self.data:
+            self.spin_ymax.blockSignals(True)
+            self.spin_ymax.setValue(self._n_loaded())
+            self.spin_ymax.blockSignals(False)
             self.update_plot()
 
     def _on_cmap_changed(self):
@@ -2785,6 +2983,10 @@ class TOFExplorer(QMainWindow):
         # a baseline belonged to the previous data set
         self._clear_baseline_state()
         self.data = data
+        aw = self._analysis_window
+        if aw is not None and aw.data is not data and aw.isVisible():
+            aw.data_changed(f"the main window now shows {os.path.basename(self.folder)}; this analysis is of "
+                            f"{os.path.basename(aw.folder)}")
         for b in (self.btn_analyze, self.btn_export_pdf, self.btn_load_baseline, self.btn_enable_peak):
             b.setEnabled(True)
         self._init_spinboxes()
@@ -2800,6 +3002,8 @@ class TOFExplorer(QMainWindow):
         if data.get("stopped_at"):
             name, why = data["stopped_at"]
             msg += f"; stopped at {name}: {why}"
+            if not self.watch_checkbox.isChecked():
+                msg += " (tick 'Auto watch' to add it and later files automatically)"
         self.progress_label.setText(msg)
         if data.get("cached") and len(files_on_disk) > n_mem:
             # bring the cache up to date with files written since it was saved
@@ -2819,6 +3023,9 @@ class TOFExplorer(QMainWindow):
         self.spin_cmax.setValue(_safe_float(cfg.get("vmax", 0.4)))
         for s in spins:
             s.blockSignals(False)
+        self.chk_follow.blockSignals(True)
+        self.chk_follow.setChecked(True)
+        self.chk_follow.blockSignals(False)
 
     def _toggle_watch(self, state):
         enabled = (state == Qt.Checked)
@@ -2826,6 +3033,7 @@ class TOFExplorer(QMainWindow):
         save_settings(GLOBAL_SETTINGS)
         if enabled:
             self.watch_timer.start()
+            self._poll_folder()  # check at once, not only after the first interval
         else:
             self.watch_timer.stop()
 
@@ -2839,6 +3047,7 @@ class TOFExplorer(QMainWindow):
         if known - set(cur):
             logger.info("Files were removed from the folder; full reload")
             cache = os.path.join(self.folder, "processed_cache.npz")
+            self._cache_writer.wait()
             if os.path.exists(cache):
                 os.remove(cache)
             self._start_loading(self.folder)
@@ -2878,9 +3087,13 @@ class TOFExplorer(QMainWindow):
         n_have = self.data["analog"].shape[0]
         expected = file_number(self.last_file_list[-1]) + 1 if self.last_file_list else 0
         rows_a, rows_c, added, waiting = [], [], [], None
+        newest = max(new_file_paths, key=file_number)
         for fpath in sorted(new_file_paths, key=file_number):
             if file_number(fpath) != expected:
                 waiting = (fpath, f"TOF_{expected}.dat is missing")
+                break
+            if not all(file_settled(p, fpath == newest) for p in companion_files(fpath)):
+                waiting = (fpath, "was written less than 2 s ago")
                 break
             try:
                 df = read_tof_file(fpath)
@@ -2907,17 +3120,17 @@ class TOFExplorer(QMainWindow):
         self.data["counting"] = np.vstack([self.data["counting"], subC])
         # the cache always holds the raw data, never a baseline-subtracted state
         raw = self._original_data if self._original_data is not None else self.data
-        np.savez_compressed(os.path.join(self.folder, "processed_cache.npz"),
-                            tof=self.data["tof"], analog=raw["analog"], counting=raw["counting"])
+        self._cache_writer.save(os.path.join(self.folder, "processed_cache.npz"),
+                                dict(tof=self.data["tof"], analog=raw["analog"], counting=raw["counting"]))
         self.last_file_list = list(self.last_file_list) + added
 
         n_files = self.data["analog"].shape[0]
-        old_ymax = self.spin_ymax.value()
-        self.spin_ymax.blockSignals(True)
-        if old_ymax >= n_have:  # the view showed the newest file: keep following
+        if self.chk_follow.isChecked():  # the view shows the newest file: extend it
+            self.spin_ymax.blockSignals(True)
             self.spin_ymax.setValue(n_files)
-        self.spin_ymax.blockSignals(False)
+            self.spin_ymax.blockSignals(False)
         self.update_plot()
+        self._notify_analysis()
         self.progress_label.setText(f"{n_files} files (+{len(added)})" +
                                     (f"; waiting for {os.path.basename(waiting[0])}" if waiting else ""))
         logger.info(f"Appended {len(added)} new files")
@@ -3015,6 +3228,8 @@ class TOFExplorer(QMainWindow):
             self.ax_cbar.cla()
             self.cbar = self.figure.colorbar(self._current_mesh, cax=self.ax_cbar)
             self.cbar.set_label(("norm. " + self._intensity_unit(g)).strip() + self._sign_note(), fontsize=8)
+            self._peak_fit_lines = []      # the axes were cleared
+            self._draw_peak_fits(draw=False)
             self.canvas.draw_idle()
             self.pbar.setValue(100)
         finally:
@@ -3033,9 +3248,42 @@ class TOFExplorer(QMainWindow):
             except Exception:
                 pass
         self._peak_fit_lines = []
+        self._peak_fits = []
         self.peak_result_label.setText("FWHM: ---")
         self.btn_clear_peaks.setEnabled(False)
         self.update_plot()  # redraw the profiles (and their legends) without the fits
+
+    def _fit_context(self):
+        """What a fit was made on; a fit is only redrawn while this is unchanged."""
+        return (self._axis_mode(), self.mode_combo.currentIndex(), self.chk_invert.isChecked(),
+                calibration_summary() if self._axis_mode() != "TOF" else "",
+                self._set_key() if hasattr(self, "set_combo") else None)
+
+    def _draw_peak_fits(self, draw=True):
+        """Draw the stored Gaussian fits (they used to vanish at every live update)."""
+        for line in self._peak_fit_lines:
+            try:
+                line.remove()
+            except Exception:
+                pass
+        self._peak_fit_lines = []
+        ctx = self._fit_context()
+        kept = [f for f in self._peak_fits if f[4] == ctx]
+        if len(kept) < len(self._peak_fits):  # axis, channel or data set changed: the fits no longer apply
+            self._peak_fits = kept
+            if not kept:
+                self.peak_result_label.setText("FWHM: ---")
+                self.btn_clear_peaks.setEnabled(False)
+        for side, a, b, label, _ in kept:
+            if side == "h":
+                line, = self.ax_hprof.plot(a, b, "r-", linewidth=2, label=label)
+                self.ax_hprof.legend(fontsize=8)
+            else:
+                line, = self.ax_vprof.plot(b, a, "r-", linewidth=2, label=label)
+                self.ax_vprof.legend(fontsize=8)
+            self._peak_fit_lines.append(line)
+        if draw:
+            self.canvas.draw_idle()
 
     def _on_canvas_click(self, event):
         if not self._peak_selection_active or event.button != 1 or event.xdata is None:
@@ -3086,10 +3334,9 @@ class TOFExplorer(QMainWindow):
             (amp, center, sigma, offset), perr = self._gauss_fit(x_data, y_data)
             fwhm, fwhm_err = calculate_fwhm(abs(sigma)), calculate_fwhm(perr[2])
             x_fit = np.linspace(x_data.min(), x_data.max(), 200)
-            line, = self.ax_hprof.plot(x_fit, gaussian_profile(x_fit, amp, center, sigma, offset), 'r-',
-                                       linewidth=2, label=f'FWHM={fwhm:.3g} {unit}')
-            self._peak_fit_lines.append(line)
-            self.ax_hprof.legend(fontsize=8)
+            self._peak_fits.append(("h", x_fit, gaussian_profile(x_fit, amp, center, sigma, offset),
+                                    f'FWHM={fwhm:.3g} {unit}', self._fit_context()))
+            self._draw_peak_fits(draw=False)
             self.peak_result_label.setText(f"Top profile:\nFWHM: {fwhm:.4g} ± {fwhm_err:.2g} {unit}\n"
                                            f"Center: {center:.4g} ± {perr[1]:.2g} {unit}\nAmplitude: {amp:.3e}")
             logger.info(f"Top profile peak: center {center:.4f} {unit}, FWHM {fwhm:.4f} ± {fwhm_err:.4f} {unit}")
@@ -3117,10 +3364,9 @@ class TOFExplorer(QMainWindow):
             (amp, center, sigma, offset), perr = self._gauss_fit(files, prof)
             fwhm, fwhm_err = calculate_fwhm(abs(sigma)), calculate_fwhm(perr[2])
             y_fit = np.linspace(files.min(), files.max(), 200)
-            line, = self.ax_vprof.plot(gaussian_profile(y_fit, amp, center, sigma, offset), y_fit, 'r-',
-                                       linewidth=2, label=f'FWHM={fwhm:.1f} files')
-            self._peak_fit_lines.append(line)
-            self.ax_vprof.legend(fontsize=8)
+            self._peak_fits.append(("v", y_fit, gaussian_profile(y_fit, amp, center, sigma, offset),
+                                    f'FWHM={fwhm:.1f} files', self._fit_context()))
+            self._draw_peak_fits(draw=False)
             self.peak_result_label.setText(f"Right profile:\nFWHM: {fwhm:.1f} ± {fwhm_err:.1f} files\n"
                                            f"Center: {center:.1f} (file index)\nAmplitude: {amp:.3e}")
             self.btn_clear_peaks.setEnabled(True)
@@ -3145,6 +3391,11 @@ class TOFExplorer(QMainWindow):
             self.coord_label.setText("X: --- | Y: ---")
 
     # ------------------------------------------------------------ analysis
+    def _notify_analysis(self, reason=None):
+        w = self._analysis_window
+        if w is not None and w.data is self.data:
+            w.data_changed(reason)
+
     def open_analysis(self):
         if not self.data:
             QMessageBox.information(self, "No data", "Load a folder first")
@@ -3289,6 +3540,7 @@ class TOFExplorer(QMainWindow):
         self.btn_reset_baseline.setEnabled(True)
         how = "file by file" if bp["file_by_file"] else f"mean of baseline files {fs}-{fe - 1}"
         self.progress_label.setText(f"Baseline subtracted ({how}).")
+        self._notify_analysis("the baseline subtraction changed in the main window")
         logger.info(f"Baseline subtracted ({how})")
         self.update_plot()
         return True
@@ -3306,9 +3558,11 @@ class TOFExplorer(QMainWindow):
         if self.data:
             self.update_plot()
         self.progress_label.setText("Baseline removed; showing the original data.")
+        self._notify_analysis("the baseline subtraction was removed in the main window")
 
     def closeEvent(self, event):
         self.watch_timer.stop()
+        self._cache_writer.wait()  # let the last cache save finish
         for th in (self._baseline_loader, self.loader):
             if th is not None and th.isRunning():
                 th.wait()
